@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::beat_sync::{BeatSync, TempoRegionId};
 use super::track::{AudioChannels, Marker, Track, TrackItem, TrackKind};
 use super::{
     Caption, CaptionTrack, ClipId, Deserialize, EffectInstance, FrameRate, MarkerId, MergedClip, MixerStrip, MulticamSource, Serialize, TICKS_PER_SECOND, Tick,
@@ -176,6 +177,10 @@ pub struct Sequence {
     /// Split In/Out points (Markers ▸ Mark Split): per-channel overrides of `mark_in`/`mark_out`.
     #[serde(default, skip_serializing_if = "SplitMarks::is_empty")]
     pub split: SplitMarks,
+    /// Beat Sync settings (tempo, offset, tempo regions, photo duration overrides). `None` until
+    /// Beat Sync is first turned on for this sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beat_sync: Option<BeatSync>,
 }
 
 /// Split edit points: separate video and audio In/Out points (Markers ▸ Mark Split). `None` means
@@ -300,6 +305,17 @@ impl Sequence {
         for cam in self.multicam.iter_mut().flat_map(|m| &mut m.cameras) {
             cam.video_track.iter_mut().chain(&mut cam.audio_tracks).for_each(track);
         }
+        if let Some(b) = &mut self.beat_sync {
+            b.track.iter_mut().for_each(track);
+            b.regions.iter_mut().for_each(|r| r.id = TempoRegionId(alloc()));
+            b.overrides = std::mem::take(&mut b.overrides)
+                .into_iter()
+                .map(|(mut c, d)| {
+                    clip(&mut c);
+                    (c, d)
+                })
+                .collect();
+        }
     }
     pub fn track(&self, id: TrackId) -> Option<&Track> {
         self.all_tracks().find(|t| t.id == id)
@@ -352,6 +368,9 @@ impl Sequence {
         }
         for t in &self.caption_tracks {
             t.check_bounds()?;
+        }
+        if let Some(b) = &self.beat_sync {
+            b.check()?;
         }
         Ok(())
     }

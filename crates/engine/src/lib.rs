@@ -12,6 +12,7 @@
 
 pub mod aaf_omf;
 pub mod autosave;
+pub mod beat_sync;
 pub mod captions;
 pub mod clip_ops;
 pub mod color;
@@ -1074,9 +1075,12 @@ impl Session {
     pub fn edit<R>(&mut self, label: &str, f: impl FnOnce(&mut Project, &mut EditorState) -> Result<R>) -> Result<R> {
         let mut p = (*self.project).clone();
         let mut st = self.state.clone();
+        let locks = beat_sync::suspend_sync_locks(&mut p, label);
         let r = f(&mut p, &mut st)?;
+        beat_sync::restore_sync_locks(&self.project, &mut p, locks);
         self.refuse_self_nesting(&p)?;
         self.drop_orphan_transitions(&mut p);
+        beat_sync::relayout(&self.project, &mut p)?;
         let old = std::mem::replace(&mut self.project, Arc::new(p));
         self.history.undo.push((label.to_string(), old, self.command_origin.clone()));
         if self.history.undo.len() > self.history.limit {
@@ -1101,9 +1105,12 @@ impl Session {
         }
         let mut p = (*self.project).clone();
         let mut st = self.state.clone();
+        let locks = beat_sync::suspend_sync_locks(&mut p, label);
         let r = f(&mut p, &mut st)?;
+        beat_sync::restore_sync_locks(&self.project, &mut p, locks);
         self.refuse_self_nesting(&p)?;
         self.drop_orphan_transitions(&mut p);
+        beat_sync::relayout(&self.project, &mut p)?;
         self.project = Arc::new(p);
         self.state = st;
         self.drop_stale_gap();
@@ -1471,6 +1478,8 @@ mod audio_placement_tests;
 mod autosave_tests;
 #[cfg(test)]
 mod avi_import_tests;
+#[cfg(test)]
+mod beat_sync_tests;
 #[cfg(test)]
 mod clip_mismatch_tests;
 #[cfg(test)]

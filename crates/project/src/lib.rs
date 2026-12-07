@@ -60,6 +60,7 @@ macro_rules! id_type {
     };
 }
 
+mod beat_sync;
 mod item;
 mod label;
 mod sequence;
@@ -68,6 +69,7 @@ mod source;
 mod track;
 mod view;
 
+pub use beat_sync::{BeatSync, Bpm, TempoRegion, TempoRegionId};
 pub use item::{AudioChannelMap, Bin, BinEntry, FREEFORM_STACK, Interpretation, ItemKind, MediaClip, MediaIdentity, MediaRef, ProjectItem};
 pub use label::Label;
 pub(crate) use sequence::bounded_time_range;
@@ -214,6 +216,7 @@ impl Project {
                 ItemKind::Subclip { parent, .. } => see(parent.0),
                 ItemKind::Sequence(s) => {
                     s.markers.iter().for_each(|mk| see(mk.id.0));
+                    s.beat_sync.iter().flat_map(|b| &b.regions).for_each(|r| see(r.id.0));
                     mixer(&s.master_mixer).for_each(&mut see);
                     for t in s.all_tracks().chain(&s.submix_tracks) {
                         see(t.id.0);
@@ -410,6 +413,7 @@ impl Project {
             multicam: None,
             merged: None,
             split: SplitMarks::default(),
+            beat_sync: None,
         };
         for i in 0..v {
             let id = TrackId(self.alloc_id());
