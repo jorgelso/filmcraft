@@ -39,6 +39,7 @@ mod scrollbars;
 mod snap;
 mod waveforms;
 
+pub(crate) use beat::delete_selected_region;
 #[cfg(test)]
 use clips::MAX_THUMBNAIL_TILES;
 use clips::{DuplicateMarkers, DuplicatesKey, draw_clip, draw_transition, duplicate_markers, paint_duplicate_stripes, paint_hatch, paint_through_edit};
@@ -123,6 +124,9 @@ pub struct TlState {
     /// The x of each Beat Sync beat line drawn this frame (visible range only, thinned), for the
     /// ticks in the tempo band.
     beat_xs: Vec<f32>,
+    /// The tempo region last pressed in the tempo band: Clear (Delete) removes it. A press elsewhere
+    /// in the Timeline deselects it.
+    pub tempo_selected: Option<filmcraft_project::TempoRegionId>,
 }
 
 impl TlState {
@@ -685,7 +689,12 @@ fn draw_clips(
                 let inside = p.with_clip_rect(body.intersect(p.clip_rect()));
                 paint_duplicate_stripes(app, &inside, layout, &d.ranges, start - it.start, (body.max.y - 3.0, body.max.y), visible, col, it.id);
             }
-            app.auto.add(&format!("timeline.clip.{}", it.id.0), body.intersect(content), &it.name);
+            if beat_overrides.is_some_and(|o| o.contains_key(&it.id)) {
+                // the pin, in words, in the clip's name
+                app.auto.add(&format!("timeline.clip.{}", it.id.0), body.intersect(content), &tlf!("{name}, manual beat duration", name = it.name.clone()));
+            } else {
+                app.auto.add(&format!("timeline.clip.{}", it.id.0), body.intersect(content), &it.name);
+            }
             // a nest that runs past the end of its sequence's contents: that part is empty
             if !previews.contains_key(&it.id)
                 && let Some(empty) = app.session.project.nest_overhang(it)

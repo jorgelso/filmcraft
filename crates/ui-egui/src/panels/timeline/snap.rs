@@ -8,6 +8,18 @@ pub(in super::super) fn snap(app: &mut FilmcraftApp, seq: &Sequence, layout: &La
     snap_to(app, seq, layout, t, exclude, true)
 }
 
+/// [`snap`] for a dragged tempo region: never onto `skip` (the region's own edges as they were
+/// at the press, which would hold a small move where it began).
+pub(super) fn snap_skipping(app: &mut FilmcraftApp, seq: &Sequence, layout: &Layout, t: Tick, skip: &[Tick]) -> Tick {
+    match targets(app, seq, layout, t, &[], true).into_iter().find(|(_, c)| !skip.contains(c)) {
+        Some((_, c)) => {
+            app.tl.snap_x = Some(layout.x_of(c));
+            c
+        }
+        None => t,
+    }
+}
+
 /// Where a dragged playhead lands: [`snap`], but not onto itself, or it would stick where it is
 /// and only move in jumps of `SNAP_PX` (#164).
 pub(super) fn snap_playhead(app: &mut FilmcraftApp, seq: &Sequence, layout: &Layout, t: Tick) -> Tick {

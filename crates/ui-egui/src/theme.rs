@@ -348,6 +348,8 @@ impl Tokens {
                 tempo_region_fill: Color32::from_rgb(0xaa, 0xcd, 0xd7),
                 tempo_region_edge: Color32::from_rgb(0x1e, 0x46, 0x52),
                 tempo_region_text: Color32::from_rgb(0x16, 0x16, 0x16),
+                beat_pin: Color32::from_rgb(0xfa, 0xfa, 0xfa),
+                beat_pin_bg: Color32::from_rgb(0x28, 0x28, 0x28),
                 tl_bg: Color32::from_rgb(210, 210, 210),
                 tl_track_bg: Color32::from_rgb(222, 222, 222),
                 tl_track_bg_alt: Color32::from_rgb(228, 228, 228),

@@ -168,3 +168,33 @@ fn reset_beat_duration_in_the_clip_menu_gives_a_photo_back_to_the_grid() {
     d.frames(2);
     assert!(!d.has(&pin), "and the pin is gone");
 }
+
+/// A mouse drag of a region selects it without taking the keyboard: the app's shortcuts keep
+/// working (Cmd+Z undoes the drag, Space plays), and Delete removes the selected region.
+#[test]
+fn shortcuts_work_after_dragging_a_tempo_region() {
+    let (mut d, a, b) = Driver::with_regions();
+    let before = d.region(a);
+    let body = d.expect_rect(&format!("timeline.tempoRegion.{a}"));
+    let (x, y) = (body[0] + body[2] / 2.0, body[1] + body[3] / 2.0);
+    d.ok("ui.drag", json!({"from": {"x": x, "y": y}, "to": {"x": x - body[2] / 4.0, "y": y}, "steps": 8}));
+    d.frames(3);
+    assert_ne!(d.region(a), before, "the drag moved the region");
+    d.ok("ui.key", json!({"key": "Cmd+Z"}));
+    d.frames(2);
+    assert_eq!(d.region(a), before, "Cmd+Z undid the drag");
+    assert!(!d.harness.state().playback.playing);
+    d.ok("ui.key", json!({"key": "Space"}));
+    d.frames(2);
+    assert!(d.harness.state().playback.playing, "Space plays");
+    d.ok("ui.key", json!({"key": "Space"}));
+    d.frames(2);
+    // Delete removes the region the drag selected, not the clips
+    let clips = d.app().session.active_sequence().unwrap().video_tracks[0].items.len();
+    d.ok("ui.key", json!({"key": "Delete"}));
+    d.frames(2);
+    let sync = d.sync().unwrap();
+    assert!(sync.region(filmcraft_project::TempoRegionId(a)).is_none(), "the selected region is gone");
+    assert!(sync.region(filmcraft_project::TempoRegionId(b)).is_some(), "the other stays");
+    assert_eq!(d.app().session.active_sequence().unwrap().video_tracks[0].items.len(), clips, "no clip was cleared");
+}

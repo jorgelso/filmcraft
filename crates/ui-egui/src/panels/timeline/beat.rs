@@ -18,7 +18,7 @@ use filmcraft_edit::beat::TempoMap;
 use filmcraft_project::{BeatSync, Bpm, TempoRegion, TempoRegionId};
 
 use super::layout::Layout;
-use super::snap::snap;
+use super::snap::snap_skipping;
 use super::{
     ClipId, CursorIcon, Drag, EDGE_PX, FilmcraftApp, Icon, Rect, SNAP_PX, Sense, Sequence, Stroke, Tick, Tokens, TrackItem, format_time, icons, json, pos2,
     vec2,
@@ -229,6 +229,16 @@ fn zone(w: f32) -> f32 {
 /// Enter opens its tempo dialog; Delete removes it; the arrow keys move it a frame (Shift: ten).
 /// The right-click menu offers the same. The band's own right-click menu adds regions.
 pub(super) fn tempo_band(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layout: &Layout, t: &Tokens) {
+    // a region deleted (undo, a script) or Beat Sync turned off mid-drag: nothing left to drag or select
+    let exists = |id: TempoRegionId| active(seq).is_some_and(|b| b.region(id).is_some());
+    if let Some(Drag::TempoRegion { id, .. }) = app.tl.drag
+        && !exists(id)
+    {
+        app.tl.drag = None;
+    }
+    if app.tl.tempo_selected.is_some_and(|id| !exists(id)) {
+        app.tl.tempo_selected = None;
+    }
     let Some(sync) = active(seq) else { return };
     let ctx = ui.ctx().clone();
     let band = band_rect(layout);
@@ -240,7 +250,10 @@ pub(super) fn tempo_band(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequen
     // the band itself (under the regions): its menu adds regions
     let bg = ui.interact(band, Id::unique("timeline-tempo-band"), Sense::click());
     bg.widget_info(|| WidgetInfo::labeled(Role::Group, true, tl!("Tempo regions")));
-    app.auto.add("timeline.tempoBand", band, "Tempo regions");
+    app.auto.add("timeline.tempoBand", band, tl!("Tempo regions"));
+    if bg.clicked() || bg.secondary_clicked() {
+        app.tl.tempo_selected = None;
+    }
     bg.context_menu(|ui| band_menu(app, &ctx, ui, seq));
     for r in &sync.regions {
         let shown = match app.tl.drag {
@@ -332,10 +345,20 @@ impl Region<'_> {
         let (r, body) = (self.r, self.body);
         let ctx = ui.ctx().clone();
         let resp = ui.interact(hit_rect(self.layout, body), Id::unique(("timeline-tempo-region", r.id.0)), Sense::click_and_drag());
+        // a press with the pointer selects the region but leaves the keyboard focus alone (the
+        // app's shortcuts keep working); Tab gives it the focus, for the keys below
+        let by_pointer = ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_released());
+        if by_pointer && (resp.clicked() || resp.drag_started() || resp.drag_stopped() || resp.secondary_clicked()) {
+            app.tl.tempo_selected = Some(r.id);
+            if resp.has_focus() {
+                resp.surrender_focus();
+            }
+        }
         let focused = resp.has_focus();
+        let selected = focused || app.tl.tempo_selected == Some(r.id);
         let name = tlf!("{bpm} tempo region, {from} to {to}", bpm = self.bpm.clone(), from = self.fmt(r.start), to = self.fmt(r.end));
-        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, focused, &name));
-        self.paint(ui, p, t, focused);
+        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, &name));
+        self.paint(ui, p, t, selected);
         self.register(app, &resp, &name);
         // cursor and tooltip: what a press here would grab
         if app.tl.drag.is_none()
@@ -347,9 +370,6 @@ impl Region<'_> {
                 ui.label(tlf!("Start: {tc}", tc = self.fmt(r.start)));
                 ui.label(tlf!("End: {tc}", tc = self.fmt(r.end)));
             });
-        }
-        if resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
-            resp.request_focus();
         }
         self.drag(app, &ctx, &resp);
         if resp.double_clicked() {
@@ -377,10 +397,10 @@ impl Region<'_> {
     }
 
     /// Fill, outline (thicker in the focus colour when selected), end handles and the tempo.
-    fn paint(&self, ui: &egui::Ui, p: &egui::Painter, t: &Tokens, focused: bool) {
+    fn paint(&self, ui: &egui::Ui, p: &egui::Painter, t: &Tokens, selected: bool) {
         let body = self.body;
         p.rect_filled(body, 2.0, t.tempo_region_fill);
-        let stroke = if focused { Stroke::new(2.0, t.focus) } else { Stroke::new(1.0, t.tempo_region_edge) };
+        let stroke = if selected { Stroke::new(2.0, t.focus) } else { Stroke::new(1.0, t.tempo_region_edge) };
         p.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Inside);
         for x in [body.min.x, body.max.x] {
             p.rect_filled(Rect::from_center_size(pos2(x, body.center().y), vec2(3.0, body.height())), 1.0, t.tempo_region_edge);
@@ -431,13 +451,17 @@ impl Region<'_> {
                 let delta = rate.snap_nearest(layout.tick_at(pp.x) - from);
                 let room = room(self.sync, r.id);
                 let frame = self.frame();
-                // the end that moves lands on a snap target (beats, edits, markers…) when one is near
+                // the end that moves lands on a snap target (beats, edits, markers…) when one is near,
+                // but not on the region's own edges, which would hold a small move where it began
+                let own = [r.start, r.end];
+                let mut snapped = |t: Tick| snap_skipping(app, seq, layout, rate.snap_nearest(t), &own);
                 let (s, e) = match edge {
-                    Some(Edge::In) => moved(r, room, edge, snap(app, seq, layout, rate.snap_nearest(r.start + delta), &[]) - r.start, frame),
-                    Some(Edge::Out) => moved(r, room, edge, snap(app, seq, layout, rate.snap_nearest(r.end + delta), &[]) - r.end, frame),
+                    Some(Edge::In) => moved(r, room, edge, snapped(r.start + delta) - r.start, frame),
+                    Some(Edge::Out) => moved(r, room, edge, snapped(r.end + delta) - r.end, frame),
                     None => {
-                        let d1 = snap(app, seq, layout, r.start + delta, &[]) - r.start;
-                        let d = if d1 != delta { d1 } else { snap(app, seq, layout, r.end + delta, &[]) - r.end };
+                        // the start on a frame (and a snap target when one is near), the end alike
+                        let d1 = snapped(r.start + delta) - r.start;
+                        let d = if d1 != delta { d1 } else { snapped(r.end + delta) - r.end };
                         moved(r, room, None, d, frame)
                     }
                 };
@@ -495,6 +519,19 @@ fn open_tempo(app: &mut FilmcraftApp, r: &TempoRegion) {
     if let Err(e) = crate::panels::clip_dialogs::open(app, "beatSync.editRegion", json!({"id": r.id.0, "bpm": r.bpm.as_f64()})) {
         app.ui.status = e;
     }
+}
+
+/// Clear (Delete) in the Timeline while a tempo region is selected: delete it instead of the clips.
+/// Whether it did.
+pub(crate) fn delete_selected_region(app: &mut FilmcraftApp) -> bool {
+    let Some(id) = app.tl.tempo_selected else { return false };
+    let Some(r) = app.session.active_sequence().and_then(|q| active(q)).and_then(|b| b.region(id)).copied() else {
+        app.tl.tempo_selected = None;
+        return false;
+    };
+    delete_region(app, &r);
+    app.tl.tempo_selected = None;
+    true
 }
 
 fn delete_region(app: &mut FilmcraftApp, r: &TempoRegion) {
@@ -595,7 +632,7 @@ pub(super) fn paint_override_pin(app: &mut FilmcraftApp, p: &egui::Painter, body
     let chip = Rect::from_min_size(pos2(right - 13.0, body.min.y + 2.0), vec2(13.0, 13.0));
     p.rect_filled(chip, 2.0, t.beat_pin_bg);
     icons::paint(p, chip.shrink(1.5), Icon::Pin, t.beat_pin);
-    app.auto.add(&format!("timeline.clip.{}.beatOverride", it.id.0), chip.intersect(p.clip_rect()), "manual beat duration");
+    app.auto.add(&format!("timeline.clip.{}.beatOverride", it.id.0), chip.intersect(p.clip_rect()), tl!("manual beat duration"));
 }
 
 #[cfg(test)]
