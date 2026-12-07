@@ -5143,6 +5143,9 @@ fn ripple_delete_gap(s: &mut Session, g: crate::GapSelection) -> Result<Value> {
 /// `sequence.closeGap` with no gap selected: every span where no track has anything, between In
 /// and Out (the whole sequence without them), closes in one undo step (#1986).
 fn close_sequence_gaps(s: &mut Session) -> Result<Value> {
+    if let Some(q) = s.active_sequence() {
+        crate::beat_sync::refuse_range_cut(q, "Close Gap")?;
+    }
     let within = in_out_range(s)?;
     let gaps = s.active_sequence().map(|q| crate::sequence_extras::sequence_gaps(q, Some(within))).unwrap_or_default();
     let Some(first) = gaps.first().copied() else {

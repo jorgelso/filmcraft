@@ -123,13 +123,13 @@ fn is_photo(p: &Project, item: ItemId) -> bool {
     matches!(p.item(item).map(|i| &i.kind), Some(ItemKind::Media(m)) if matches!(m.info.kind, filmcraft_media::MediaKind::Still))
 }
 
-/// Lift, Extract and the other edits that cut a time range across tracks are refused while Beat
-/// Sync is on: they would cut the music on other tracks, or leave the partners of the clips they
-/// cut behind.
+/// Lift, Extract, Close Gap and the other edits that cut or close a time range across tracks are
+/// refused while Beat Sync is on: they would cut or move the music on other tracks, or leave the
+/// partners of the clips they cut behind.
 pub(crate) fn refuse_range_cut(q: &Sequence, what: &str) -> Result<()> {
     if q.beat_sync_track().is_some() {
         return Err(EngineError::Other(format!(
-            "{what} is not available while Beat Sync is on: it would cut the music on other tracks. Select the clips on the Beat Sync track and delete them instead"
+            "{what} is not available while Beat Sync is on: it would cut or move the music on other tracks. Select the clips on the Beat Sync track and delete them instead"
         )));
     }
     Ok(())
@@ -205,20 +205,25 @@ fn locked_error(q: &Sequence, track: TrackId) -> EngineError {
 /// pieces stay side by side is a razor (both pieces keep their lengths); one with other clips put
 /// between the pieces is an insert into the photo, which is rejoined (the right piece goes, the
 /// photo gets its length back) with the inserted clips after it.
-fn split_photos(track: &filmcraft_project::Track, was: &HashMap<ClipId, (Tick, Tick)>, photos: &HashSet<ItemId>) -> Vec<(usize, usize, Tick)> {
+fn split_photos(track: &filmcraft_project::Track, was: &HashMap<ClipId, (Tick, Tick, Tick)>, photos: &HashSet<ItemId>) -> Vec<(usize, usize, Tick)> {
     let mut out = Vec::new();
     let mut taken: HashSet<usize> = HashSet::new();
     for (k, p) in track.items.iter().enumerate() {
-        let Some(&(_, d)) = was.get(&p.id) else { continue };
+        let Some(&(_, d, _)) = was.get(&p.id) else { continue };
         if !photos.contains(&p.item) || p.duration >= d {
             continue;
         }
-        let piece = track
+        let candidates: Vec<(usize, &TrackItem)> = track
             .items
             .iter()
             .enumerate()
             .skip(k + 1)
-            .find(|(j, n)| !taken.contains(j) && !was.contains_key(&n.id) && n.item == p.item && n.duration + p.duration == d);
+            .filter(|(j, n)| !taken.contains(j) && !was.contains_key(&n.id) && n.item == p.item && n.duration + p.duration == d)
+            .collect();
+        // the photo's own item inserted into it is a candidate too: the right piece is the one whose
+        // media continues the photo's
+        let continues = p.source_in + Tick((p.duration.0 as f64 * p.speed.abs()).round() as i64);
+        let piece = candidates.iter().find(|(_, n)| n.source_in == continues).or(candidates.first()).copied();
         if let Some((j, _)) = piece {
             taken.insert(j);
             out.push((k, j, d));
@@ -233,9 +238,9 @@ fn lay_out(before: Option<&Sequence>, q: &mut Sequence, photos: &HashSet<ItemId>
     let rate = q.settings.frame_rate;
     let beat_id = q.video_tracks[beat].id;
     let beat_locked = q.video_tracks[beat].locked;
-    // (start, duration) before the edit, of the clips that were on the Beat Sync track
-    let was: HashMap<ClipId, (Tick, Tick)> =
-        before.and_then(|b| b.track(beat_id)).map(|t| t.items.iter().map(|i| (i.id, (i.start, i.duration))).collect()).unwrap_or_default();
+    // (start, duration, source In) before the edit, of the clips that were on the Beat Sync track
+    let was: HashMap<ClipId, (Tick, Tick, Tick)> =
+        before.and_then(|b| b.track(beat_id)).map(|t| t.items.iter().map(|i| (i.id, (i.start, i.duration, i.source_in))).collect()).unwrap_or_default();
     let track = &mut q.video_tracks[beat];
     track.items.sort_by_key(|i| i.start);
     let mut settled: HashSet<ClipId> = HashSet::new();
@@ -258,7 +263,7 @@ fn lay_out(before: Option<&Sequence>, q: &mut Sequence, photos: &HashSet<ItemId>
     }
     // rule 7: a photo the edit resized keeps its new duration
     for i in track.items.iter().filter(|i| photos.contains(&i.item) && !settled.contains(&i.id)) {
-        if let Some(&(_, d)) = was.get(&i.id)
+        if let Some(&(_, d, _)) = was.get(&i.id)
             && d != i.duration
         {
             sync.overrides.insert(i.id, i.duration);
@@ -281,14 +286,16 @@ fn lay_out(before: Option<&Sequence>, q: &mut Sequence, photos: &HashSet<ItemId>
         return Err(EngineError::Other("Beat Sync could not lay out the track".into()));
     }
     let mut moved: HashMap<ClipId, Moved> = HashMap::new();
-    // per link group on the track: (start before the edit, start after the edit, laid-out start)
+    // per link group on the track: (start before the edit when the edit kept its media where it
+    // was, start after the edit, laid-out start)
     let mut links: HashMap<u64, (Option<Tick>, Tick, Tick)> = HashMap::new();
     for (i, (start, dur)) in track.items.iter_mut().zip(placed) {
         if dur <= Tick::ZERO {
             return Err(EngineError::Other(format!("Beat Sync would give “{}” no duration", i.name)));
         }
         if let Some(l) = i.link {
-            links.entry(l).or_insert((was.get(&i.id).map(|w| w.0), i.start, start));
+            let same_media = |w: &&(Tick, Tick, Tick)| w.2 == i.source_in;
+            links.entry(l).or_insert((was.get(&i.id).filter(same_media).map(|w| w.0), i.start, start));
         }
         if i.start == start && i.duration == dur {
             continue;
@@ -319,8 +326,9 @@ fn lay_out(before: Option<&Sequence>, q: &mut Sequence, photos: &HashSet<ItemId>
         })
         .unwrap_or_default();
     // rule 6: linked clips on other tracks stay in step with their clip. One the edit left where it
-    // was keeps its offset from the clip from before the edit; one the edit moved (with its clip)
-    // moves as far as the layout moved its clip.
+    // was keeps its offset from the clip from before the edit, when the clip still starts on the
+    // same media (it only moved); otherwise (the partner moved with its clip, or the edit moved the
+    // clip's In point and so its media) it moves as far as the layout moved its clip.
     let mut locked: Option<TrackId> = None;
     for t in q.all_tracks_mut().filter(|t| t.id != beat_id) {
         let mut shifted: HashMap<ClipId, Moved> = HashMap::new();

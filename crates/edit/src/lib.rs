@@ -258,7 +258,7 @@ pub fn partners_follow(seq: &mut Sequence, snap: &BeatPartners) {
 
 /// While Beat Sync is on, only the Beat Sync track ripples: a ripple edit that does not touch it
 /// is refused rather than done without rippling.
-fn beat_ripple_allowed(rule: &RippleRule, touches_beat: bool) -> Result<()> {
+pub(crate) fn beat_ripple_allowed(rule: &RippleRule, touches_beat: bool) -> Result<()> {
     if rule.beat.is_some() && !touches_beat {
         return Err(EditError::Other(
             "while Beat Sync is on, only the Beat Sync track ripples: edit clips on other tracks without rippling (overwrite, delete, regular trim)".into(),
@@ -417,8 +417,23 @@ pub fn insert(seq: &mut Sequence, placements: Vec<(TrackId, TrackItem)>, ctx: &m
     let targets: Vec<TrackId> = placements.iter().map(|p| p.0).collect();
     let rule = seq.ripple_rule();
     beat_ripple_allowed(&rule, rule.beat.is_some_and(|b| targets.contains(&b)))?;
-    let snap = beat_partners(seq);
     let mut links = HashMap::new();
+    // Beat Sync: other tracks do not ripple, so a linked clip of the Beat Sync track cut at `at` has
+    // its partners cut there too (the right pieces share one new link), and they follow it
+    if let Some(b) = rule.beat.filter(|b| targets.contains(b)) {
+        let cut = seq.track(b).and_then(|t| t.items.iter().find(|i| i.start < at && at < i.end())).and_then(|i| i.link);
+        if let Some(l) = cut {
+            for t in seq.all_tracks_mut().filter(|t| !t.locked && t.id != b) {
+                if t.items.iter().any(|i| i.link == Some(l) && i.start < at && at < i.end()) {
+                    split_track_at(t, at, ctx, &mut links);
+                }
+            }
+            if let Some(t) = seq.track_mut(b) {
+                split_track_at(t, at, ctx, &mut links);
+            }
+        }
+    }
+    let snap = beat_partners(seq);
     for t in seq.all_tracks_mut() {
         if !t.locked && ((targets.contains(&t.id) && rule.target_ripples(t.id)) || rule.sync_ripples(t)) {
             insert_track_gap(t, at, dur, ctx, &mut links);

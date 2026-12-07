@@ -77,8 +77,8 @@ fn list(items: &[ItemId]) -> Value {
 }
 
 /// V1 is packed from the offset with no gaps or overlaps; every photo without its own duration
-/// ends on a beat (120 BPM, offset 0, no regions) and lasts at most two beats; linked sound on A1
-/// starts with its picture.
+/// ends on a beat (120 BPM, offset 0, no regions) and lasts at most two beats; linked sound shows
+/// the same media moment as its picture.
 fn assert_laid_out(s: &Session) {
     let q = s.active_sequence().unwrap();
     q.check().unwrap();
@@ -96,7 +96,7 @@ fn assert_laid_out(s: &Session) {
     }
     for v in &q.video_tracks[0].items {
         for a in q.audio_tracks.iter().flat_map(|t| &t.items).filter(|a| a.link.is_some() && a.link == v.link) {
-            assert_eq!(a.start, v.start, "linked sound follows its picture");
+            assert_eq!(a.start - v.start, a.source_in - v.source_in, "linked sound stays on its picture's media");
         }
     }
 }
@@ -516,5 +516,112 @@ fn overlap_errors_name_the_clips() {
     let name = &f.s.project.item(f.movie).unwrap().name;
     assert!(err.contains(&format!("“{name}”")) && err.contains("A1"), "{err}");
     assert!(!err.contains("ClipId") && !err.contains("new sound"), "no ids, and no advice about sound this call did not add: {err}");
+    assert_eq!(snapshot(&f.s), before);
+}
+
+/// The movie's sound on A1 shows the same media moment as its picture: same start offset as
+/// source offset, for every picture piece of the movie and the sound linked to it.
+fn assert_movie_in_sync(s: &Session, movie: ItemId) {
+    let q = s.active_sequence().unwrap();
+    let pictures: Vec<_> = q.video_tracks[0].items.iter().filter(|i| i.item == movie).collect();
+    assert!(!pictures.is_empty());
+    for v in pictures {
+        let sounds: Vec<_> = q.audio_tracks.iter().flat_map(|t| &t.items).filter(|a| a.link.is_some() && a.link == v.link).collect();
+        assert!(!sounds.is_empty(), "every piece of the movie keeps its sound: {v:?}");
+        for a in sounds {
+            assert_eq!(a.start - v.start, a.source_in - v.source_in, "sound and picture show the same moment");
+        }
+    }
+}
+
+fn open_source_at(s: &mut Session, item: ItemId, at: Tick) {
+    s.execute("source.open", json!({"item": item.0})).unwrap();
+    s.set_playhead(at);
+}
+
+#[test]
+fn inserting_into_a_linked_video_keeps_its_sound_in_sync() {
+    let mut f = enabled(false);
+    f.s.execute("beatSync.populate", json!({"items": list(&[f.photos[0], f.movie])})).unwrap();
+    let mv = v1(&f.s)[1];
+    let mid = f.s.sequence_rate().snap(Tick((mv.1.0 + mv.2.0) / 2));
+    open_source_at(&mut f.s, f.photos[1], mid);
+    step(&mut f.s, "source.insert", json!({}));
+    assert_eq!(v1(&f.s).len(), 4, "the movie is cut around the inserted photo");
+    assert_movie_in_sync(&f.s, f.movie);
+}
+
+#[test]
+fn paste_inserting_into_a_linked_video_keeps_its_sound_in_sync() {
+    let mut f = enabled(false);
+    f.s.execute("beatSync.populate", json!({"items": list(&[f.photos[0], f.movie])})).unwrap();
+    let (photo, _, _, _) = v1(&f.s)[0];
+    let mv = v1(&f.s)[1];
+    f.s.state.selection = vec![photo];
+    f.s.execute("edit.copy", json!({})).unwrap();
+    f.s.set_playhead(f.s.sequence_rate().snap(Tick((mv.1.0 + mv.2.0) / 2)));
+    step(&mut f.s, "edit.pasteInsert", json!({}));
+    assert_movie_in_sync(&f.s, f.movie);
+}
+
+#[test]
+fn moving_a_videos_in_point_leaves_its_sound_on_its_media() {
+    for cmd in ["roll", "trim"] {
+        let mut f = enabled(false);
+        f.s.execute("beatSync.populate", json!({"items": list(&[f.photos[0], f.movie, f.photos[1]])})).unwrap();
+        let c = ids(&f.s);
+        let p = match cmd {
+            "roll" => ("timeline.roll", json!({"left": c[0].0, "right": c[1].0, "deltaFrames": 3, "followLinks": true})),
+            _ => ("timeline.trim", json!({"clip": c[1].0, "edge": "in", "mode": "regular", "deltaFrames": 3})),
+        };
+        step(&mut f.s, p.0, p.1);
+        assert_movie_in_sync(&f.s, f.movie);
+    }
+}
+
+#[test]
+fn closing_sequence_gaps_is_refused() {
+    let mut f = fixture(false);
+    f.s.execute("timeline.place", json!({"item": f.movie.0, "track": "A2", "seconds": 2.0})).unwrap();
+    f.s.execute("beatSync.setOffset", json!({"seconds": 2.0})).unwrap();
+    f.s.execute("beatSync.enable", json!({"on": true})).unwrap();
+    f.s.execute("beatSync.populate", json!({"items": list(&f.photos), "audio": false})).unwrap();
+    let before = snapshot(&f.s);
+    let err = f.s.execute("sequence.closeGap", json!({})).unwrap_err().to_string();
+    assert!(err.contains("not available while Beat Sync is on"), "{err}");
+    assert_eq!(snapshot(&f.s), before, "the music stays where it is");
+    let err = f.s.execute("sequence.simplify", json!({"closeGaps": true})).unwrap_err().to_string();
+    assert!(err.contains("not available while Beat Sync is on"), "{err}");
+}
+
+#[test]
+fn inserting_a_photo_into_itself_is_an_insert_not_a_cut() {
+    let mut f = enabled(false);
+    f.s.execute("beatSync.setBpm", json!({"bpm": 6.0})).unwrap();
+    f.s.execute("beatSync.populate", json!({"items": list(&[f.photos[0], f.photos[1]])})).unwrap();
+    let order = ids(&f.s);
+    let p_end = v1(&f.s)[0].2;
+    let still = f.s.prefs.timeline.still_duration(f.s.sequence_rate());
+    open_source_at(&mut f.s, f.photos[0], p_end - still);
+    step(&mut f.s, "source.insert", json!({}));
+    let got = ids(&f.s);
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!((got[0], got[2]), (order[0], order[1]));
+    assert!(overrides(&f.s).is_empty(), "{:?}", overrides(&f.s));
+}
+
+#[test]
+fn ripple_deleting_captions_is_refused() {
+    let mut f = enabled(false);
+    f.s.execute("beatSync.populate", json!({"items": list(&f.photos)})).unwrap();
+    f.s.execute("captions.newTrack", json!({})).unwrap();
+    f.s.set_playhead(Tick(0));
+    let r = f.s.execute("captions.add", json!({"text": "One"})).unwrap();
+    let first = r["caption"].as_u64().unwrap();
+    f.s.set_playhead(Tick(4 * TICKS_PER_SECOND));
+    f.s.execute("captions.add", json!({"text": "Two"})).unwrap();
+    let before = snapshot(&f.s);
+    let err = f.s.execute("captions.delete", json!({"captions": [first], "ripple": true})).unwrap_err().to_string();
+    assert!(err.contains("only the Beat Sync track ripples"), "{err}");
     assert_eq!(snapshot(&f.s), before);
 }

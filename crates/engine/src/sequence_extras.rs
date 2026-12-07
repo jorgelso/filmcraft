@@ -486,6 +486,9 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
     let (id, report) = s.edit("Simplify Sequence", |pr, st| {
         let ItemKind::Sequence(q) = &src.kind else { return Err(EngineError::NoSequence) };
         let mut q = (**q).clone();
+        if o.close_gaps {
+            crate::beat_sync::refuse_range_cut(&q, "Simplify Sequence with Close Gaps")?;
+        }
         let report = simplify_sequence(pr, &mut q, &o);
         // the copy's tracks, clips and markers get ids of their own (see `edit.duplicate`)
         q.reassign_ids(&mut || pr.alloc_id());
