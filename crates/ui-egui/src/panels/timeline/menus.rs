@@ -189,6 +189,7 @@ pub(super) fn ruler_menu(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut e
             }
         }
     }
+    super::beat::ruler_menu(app, ctx, ui);
 }
 
 /// The menu of a right-clicked track header: add or delete tracks here, or through the dialogs of

@@ -96,6 +96,9 @@ pub(super) fn draw_top(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, se
         }
         x += 30.0;
     }
+    // the Beat Sync row under the toolbar, and the tempo band above the ruler
+    super::beat::toolbar(app, ui, rect.min.x + 12.0, rect.min.y + 57.0, seq, t);
+    super::beat::tempo_band(app, ui, seq, layout, t);
     // ----- ruler: markers row · labels · ticks · 2 pt render bar
     let clip = p.with_clip_rect(ruler);
     let label_y = ruler.min.y + 24.0;

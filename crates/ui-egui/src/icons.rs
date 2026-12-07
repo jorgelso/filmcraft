@@ -137,6 +137,10 @@ pub enum Icon {
     Moon,
     /// Colour parameters: pick a colour from the Program monitor (a pipette).
     Eyedropper,
+    /// Beat Sync: a note above an even row of beat ticks.
+    BeatSync,
+    /// A pinned value (a photo's own Beat Sync duration): a push pin.
+    Pin,
 }
 
 pub struct Pen16<'a> {
@@ -553,6 +557,21 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         ChevronDown => pen.line(&[(4.0, 6.0), (8.0, 10.0), (12.0, 6.0)]),
         ChevronRight => pen.line(&[(6.0, 4.0), (10.0, 8.0), (6.0, 12.0)]),
+        BeatSync => {
+            // a quaver: head, stem and flag
+            pen.dot(5.5, 8.0, 2.0);
+            pen.line(&[(7.5, 8.0), (7.5, 1.5)]);
+            pen.line(&[(7.5, 1.5), (11.5, 3.5)]);
+            // the beat grid under it
+            for x in [2.5, 6.5, 10.5, 14.0] {
+                pen.line(&[(x, 11.5), (x, 14.5)]);
+            }
+        }
+        Pin => {
+            pen.fill(&[(5.0, 2.0), (11.0, 2.0), (10.0, 4.0), (10.0, 8.0), (6.0, 8.0), (6.0, 4.0)]);
+            pen.line(&[(3.5, 8.5), (12.5, 8.5)]);
+            pen.line(&[(8.0, 8.5), (8.0, 14.5)]);
+        }
         Magnet => {
             pen.arc(8.0, 8.0, 4.5, 0.0, 180.0);
             pen.line(&[(3.5, 8.0), (3.5, 2.5)]);
@@ -927,6 +946,8 @@ mod tests {
         Network,
         Clock,
         Eyedropper,
+        BeatSync,
+        Pin,
     ];
 
     /// Paint `icon` at `ppp` device pixels per point into a rect of `size` points whose corner is

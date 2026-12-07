@@ -1487,6 +1487,7 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
                     }
                 }
             }
+            super::beat::clip_menu(app, ui, seq);
         });
     });
 

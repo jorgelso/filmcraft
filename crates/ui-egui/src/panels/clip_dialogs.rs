@@ -28,6 +28,13 @@
 //! - Field Options `fieldOptions.*`: `reverseFieldDominance`, `processing.<none|alwaysDeinterlace|flickerRemoval>`;
 //! - Clip Speed / Duration `speedDuration.*`: `speed`, `duration`, `reverse`, `maintainPitch`, `ripple`,
 //!   `interpolation.<frameSampling|frameBlending|opticalFlow>`;
+//! - Beat Sync Tempo `beatSyncTempo.*`: `bpm`;
+//! - Add Tempo Region `addTempoRegion.*`: `startFrame`, `endFrame` (sequence frames; sent as
+//!   `{"frame": n}`), `bpm`;
+//! - Tempo Region `editTempoRegion.*`: `bpm` (opened from a region in the Timeline's tempo band,
+//!   with its `id`);
+//! - Photo Beat Duration `photoBeatDuration.*`: `durationFrames` (sequence frames; sent as
+//!   `duration: {"frame": n}`), for `clips` (default: the selection);
 //! - Close Project `closeProject.save`, `closeProject.dontSave`, `closeProject.cancel`;
 //! - Open Project (asked once the project to open is chosen, see [`ask_before_open`])
 //!   `openProject.save`, `openProject.dontSave`, `openProject.cancel`;
@@ -65,6 +72,10 @@ fn meta(command: &str) -> Option<(&'static str, &'static str)> {
         "clip.fieldOptions" => (tl!("Field Options"), "fieldOptions"),
         "clip.speedDuration" => (tl!("Clip Speed / Duration"), "speedDuration"),
         "clip.rename" => (tl!("Rename"), "rename"),
+        "beatSync.setBpm" => (tl!("Beat Sync Tempo"), "beatSyncTempo"),
+        "beatSync.addRegion" => (tl!("Add Tempo Region"), "addTempoRegion"),
+        "beatSync.editRegion" => (tl!("Tempo Region"), "editTempoRegion"),
+        "beatSync.setPhotoDuration" => (tl!("Photo Beat Duration"), "photoBeatDuration"),
         "file.closeProject" => (tl!("Save Project"), "closeProject"),
         "app.quit" => (tl!("Save Project"), "quit"),
         "file.open" => (tl!("Save Project"), "openProject"),
@@ -136,6 +147,10 @@ pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<
         return None;
     }
     meta(id)?;
+    // a tempo region's dialog needs the region: it opens from the region itself (`open`)
+    if id == "beatSync.editRegion" {
+        return None;
+    }
     if id == "clip.rename" && rename_target(app).is_none() {
         let e = tl!("Select one clip (or a linked clip) in the Timeline, or one item in the Project panel, to rename").to_string();
         app.ui.status = e.clone();
@@ -148,6 +163,21 @@ pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<
     let (params, info) = defaults(app, id);
     app.ui.clip_dialog = Some(ClipDialogDraft { command: id.into(), params, info, error: String::new() });
     Some(Ok(json!({"dialog": meta(id).map(|m| m.1)})))
+}
+
+/// Open the dialog of command `id` with `params` over its defaults, from a panel that knows what
+/// the command acts on (the tempo region double-clicked, the photos right-clicked).
+pub fn open(app: &mut FilmcraftApp, id: &str, params: Value) -> Result<Value, String> {
+    let (_, pre) = meta(id).ok_or_else(|| format!("{id} has no dialog"))?;
+    filmcraft_engine::find_command(id).map_or(Ok(()), |c| (c.enabled)(&app.session))?;
+    let (mut p, info) = defaults(app, id);
+    if let (Some(p), Some(given)) = (p.as_object_mut(), params.as_object()) {
+        for (k, v) in given {
+            p.insert(k.clone(), v.clone());
+        }
+    }
+    app.ui.clip_dialog = Some(ClipDialogDraft { command: id.into(), params: p, info, error: String::new() });
+    Ok(json!({"dialog": pre}))
 }
 
 /// Opening the project at `path` from the UI with unsaved changes: Save / Don't Save / Cancel is
@@ -290,7 +320,38 @@ fn defaults(app: &FilmcraftApp, id: &str) -> (Value, Value) {
             )
         }
         "file.closeProject" => (json!({}), asked_over(s)),
+        "beatSync.setBpm" | "beatSync.addRegion" | "beatSync.editRegion" | "beatSync.setPhotoDuration" => beat_sync_defaults(s, id),
         _ => (json!({}), Value::Null),
+    }
+}
+
+/// The Beat Sync dialogs' defaults: the current tempo; a new region from In to Out (else the work
+/// area, else four beats from the playhead); the first selected photo's duration.
+fn beat_sync_defaults(s: &filmcraft_engine::Session, id: &str) -> (Value, Value) {
+    let q = s.active_sequence();
+    let rate = q.map(|q| q.settings.frame_rate).unwrap_or_default();
+    let fps = json!({"fps": rate.as_f64()});
+    let bpm = q.and_then(|q| q.beat_sync.as_ref()).map_or(filmcraft_project::Bpm::DEFAULT, |b| b.bpm);
+    match id {
+        "beatSync.setBpm" | "beatSync.editRegion" => (json!({"bpm": bpm.as_f64()}), Value::Null),
+        "beatSync.addRegion" => {
+            let span = q.and_then(|q| match (q.mark_in, q.mark_out) {
+                // the Out point is the last frame in
+                (Some(i), Some(o)) if o >= i => Some((i, o + rate.frame_duration())),
+                _ => q.work_area.map(|w| (w.start, w.end())),
+            });
+            let (a, b) = span.unwrap_or_else(|| {
+                let at = rate.snap_nearest(s.playhead());
+                // four beats: 4 × 60 / bpm seconds
+                let beats = filmcraft_time::Tick::from_seconds_f64(240.0 / bpm.as_f64());
+                (at, rate.snap_nearest(at + beats).max(at + rate.frame_duration()))
+            });
+            (json!({"startFrame": rate.frame_at(a), "endFrame": rate.frame_at(b), "bpm": bpm.as_f64()}), fps)
+        }
+        _ => {
+            let d = q.and_then(|q| s.state.selection.iter().find_map(|c| q.find_item(*c).map(|(_, it)| it.duration))).unwrap_or(rate.frame_duration());
+            (json!({"durationFrames": rate.frame_at(d).max(1)}), fps)
+        }
     }
 }
 
@@ -354,6 +415,30 @@ fn number(ui: &mut egui::Ui, elems: &mut Elems, pre: &str, p: &mut Value, key: &
             p[key] = json!(v);
         }
     });
+}
+
+/// [`number`], returning the field (to focus it).
+fn number_field(ui: &mut egui::Ui, elems: &mut Elems, pre: &str, p: &mut Value, key: &str, label: &str, options: NumberOptions) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let mut v = p.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+        let r = ui.add(crate::widgets::number_drag(&mut v).range(options.range).suffix(options.suffix));
+        push(elems, format!("{pre}.{key}"), &r, label);
+        if r.changed() {
+            p[key] = json!(v);
+        }
+        r
+    })
+    .inner
+}
+
+/// Give `r` the keyboard focus once, when the dialog `pre` opens.
+fn focus_first(ui: &egui::Ui, r: &egui::Response, pre: &str) {
+    let first = egui::Id::unique(("clip-dialog-focused", pre.to_string()));
+    if !ui.data(|d| d.get_temp::<bool>(first).unwrap_or(false)) {
+        ui.data_mut(|d| d.insert_temp(first, true));
+        r.request_focus();
+    }
 }
 
 fn frames(ui: &mut egui::Ui, elems: &mut Elems, pre: &str, p: &mut Value, key: &str, label: &str, fps: f64) {
@@ -662,6 +747,26 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
                     }
                 }
             }
+            "beatSync.setBpm" | "beatSync.editRegion" => {
+                let r = number_field(ui, &mut elems, pre, p, "bpm", tl!("Tempo:"), NumberOptions { range: 1.0..=2000.0, suffix: " BPM" });
+                focus_first(ui, &r, pre);
+            }
+            "beatSync.addRegion" => {
+                let fps = d.info["fps"].as_f64().unwrap_or(24.0);
+                frames(ui, &mut elems, pre, p, "startFrame", tl!("Start:"), fps);
+                frames(ui, &mut elems, pre, p, "endFrame", tl!("End:"), fps);
+                number(ui, &mut elems, pre, p, "bpm", tl!("Tempo:"), NumberOptions { range: 1.0..=2000.0, suffix: " BPM" });
+                let (a, b) = (p["startFrame"].as_i64().unwrap_or(0), p["endFrame"].as_i64().unwrap_or(0));
+                valid = b > a;
+                if !valid {
+                    ui.colored_label(egui::Color32::from_rgb(0xe0, 0x60, 0x60), tl!("The region must end after it starts."));
+                }
+            }
+            "beatSync.setPhotoDuration" => {
+                let fps = d.info["fps"].as_f64().unwrap_or(24.0);
+                frames(ui, &mut elems, pre, p, "durationFrames", tl!("Duration:"), fps);
+                valid = p["durationFrames"].as_i64().is_some_and(|f| f > 0);
+            }
             "file.closeProject" | "app.quit" | "file.open" => {
                 ui.label(tlf!("Save changes to “{project_name}” before closing?", project_name));
                 ui.add_space(8.0);
@@ -719,6 +824,7 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
         ctx.data_mut(|d| {
             d.remove::<bool>(egui::Id::unique("nest-name-focused"));
             d.remove::<bool>(egui::Id::unique("rename-name-focused"));
+            d.remove::<bool>(egui::Id::unique(("clip-dialog-focused", pre.to_string())));
         });
     }
     match action {
@@ -847,6 +953,20 @@ fn finish(d: &ClipDialogDraft) -> Value {
                 }
             }
         }
+        "beatSync.addRegion" => {
+            if let Some(m) = p.as_object_mut() {
+                for (from, to) in [("startFrame", "start"), ("endFrame", "end")] {
+                    if let Some(f) = m.remove(from) {
+                        m.insert(to.into(), json!({"frame": f}));
+                    }
+                }
+            }
+        }
+        "beatSync.setPhotoDuration" => {
+            if let Some(f) = p.as_object_mut().and_then(|m| m.remove("durationFrames")) {
+                p["duration"] = json!({"frame": f});
+            }
+        }
         "file.newOfflineFile" if p["name"].as_str().is_some_and(str::is_empty) => {
             p.as_object_mut().map(|m| m.remove("name"));
         }
@@ -912,6 +1032,13 @@ pub(crate) mod tests {
 
     #[test]
     fn every_command_with_a_clip_dialog_can_be_bound() {
-        assert_dialog_commands_bindable("clip_dialogs::meta", |id| meta(id).is_some(), &[]);
+        // The Beat Sync dialogs ask for what the engine requires (`bpm`, the region's span, a
+        // duration, a region id): their engine params are not optional, so they cannot be bound
+        // until the engine defaults them.
+        assert_dialog_commands_bindable(
+            "clip_dialogs::meta",
+            |id| meta(id).is_some(),
+            &["beatSync.setBpm", "beatSync.addRegion", "beatSync.editRegion", "beatSync.setPhotoDuration"],
+        );
     }
 }

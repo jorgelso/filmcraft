@@ -123,6 +123,10 @@ impl FilmcraftApp {
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(text).id_salt("status-text").layout(egui::Layout::left_to_right(egui::Align::Center)));
         let shown = row.add(egui::Label::new(egui::RichText::new(&hint).font(Tokens::ui(11.0)).color(t.text_dim)).selectable(true).truncate());
         self.auto.add("status.text", shown.rect, &hint);
+        // a live region: a change made away from the focus (a status message) is read out
+        if ui.ctx().has_accesskit_node(shown.id) {
+            ui.ctx().accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        }
     }
 
     /// The running job (export / render previews), if any; plays the rendered range when a preview

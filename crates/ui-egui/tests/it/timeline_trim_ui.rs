@@ -660,6 +660,11 @@ fn move_existing_clip_to_a_new_track(audio: bool, linked: bool) {
     d.exec("sequence.linkedSelection", json!({"on": linked}));
     d.exec("sequence.snap", json!({"on": false}));
     d.ok("ui.set", json!({"timeline":{"videoTrackHeight":32,"audioTrackHeight":32}}));
+    if audio {
+        // the divider a little higher, as a user would drag it, so the audio tracks leave room
+        // above the Mix row whatever height the Timeline's top block takes
+        d.harness.state_mut().ui.timeline.split = 0.45;
+    }
     d.frames(6);
     let q = d.app().session.active_sequence().unwrap();
     let tracks = if audio { &q.audio_tracks } else { &q.video_tracks };

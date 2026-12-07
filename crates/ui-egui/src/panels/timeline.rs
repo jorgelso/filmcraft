@@ -28,6 +28,7 @@ use super::timeline_hit::{
 };
 pub use super::timeline_hit::{Hit, ROLL_PX, hit, selection_trim_kind};
 
+mod beat;
 mod clips;
 mod headers;
 mod interact;
@@ -61,7 +62,8 @@ pub(crate) use waveforms::request_peaks;
 #[cfg(test)]
 use waveforms::{source_peaks, waveform_display_gain, waveform_zone_height};
 
-const TOP_H: f32 = 58.0; // timecode + toolbar (left) / ruler (right)
+/// Timecode, toolbar and the Beat Sync row (left) / the tempo band above the ruler (right).
+const TOP_H: f32 = 58.0 + beat::TEMPO_H;
 const RULER_H: f32 = 44.0;
 const SCROLLBAR_H: f32 = 17.0;
 const DIVIDER_H: f32 = 5.0;
@@ -118,6 +120,9 @@ pub struct TlState {
     /// The markers being worked out on a background thread, and where the thread leaves them.
     duplicates_pending: Option<DuplicatesKey>,
     duplicates_done: Arc<Mutex<Option<(DuplicatesKey, DuplicateMarkers)>>>,
+    /// The x of each Beat Sync beat line drawn this frame (visible range only, thinned), for the
+    /// ticks in the tempo band.
+    beat_xs: Vec<f32>,
 }
 
 impl TlState {
@@ -243,6 +248,16 @@ pub enum Drag {
     /// The work area bar dragged by an end (`edge`: that end moves) or its middle (the bar moves);
     /// `start` / `end` are where it is shown now, committed on release.
     WorkArea {
+        edge: Option<filmcraft_edit::Edge>,
+        /// As in [`Drag::Trim`].
+        from: Tick,
+        start: Tick,
+        end: Tick,
+    },
+    /// A Beat Sync tempo region dragged by an end (`edge`) or its middle, as the work area bar;
+    /// `start` / `end` are where it is shown now, committed as one `beatSync.editRegion` on release.
+    TempoRegion {
+        id: filmcraft_project::TempoRegionId,
         edge: Option<filmcraft_edit::Edge>,
         /// As in [`Drag::Trim`].
         from: Tick,
@@ -377,6 +392,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             painter.rect_filled(Rect::from_min_max(pos2(a, content.min.y), pos2(b, content.max.y)), 0.0, t.in_out_shade);
         }
     }
+
+    // ---- Beat Sync beat grid, under the clips
+    beat::draw_grid(app, &painter, seq, &layout);
 
     // ---- clips
     draw_clips(app, &ctx, &painter, seq, seq_id, &rows, &layout, content, vclip, aclip, rate, t);
@@ -619,6 +637,8 @@ fn draw_clips(
         ctx.set_cursor_icon(CursorIcon::Copy);
     }
     let duplicates = if app.session.state.show_duplicate_frame_markers { duplicate_markers(app, ctx, seq_id, seq) } else { Arc::default() };
+    // photos with their own Beat Sync duration get a pin (a map lookup per drawn clip)
+    let beat_overrides = seq.beat_sync.as_ref().filter(|b| b.enabled).map(|b| &b.overrides).filter(|o| !o.is_empty());
     for r in rows {
         let Some(tr) = seq.track(r.track) else { continue };
         let clip_rect = if r.kind == TrackKind::Video { vclip } else { aclip };
@@ -651,6 +671,9 @@ fn draw_clips(
             let x1 = layout.x_of(start + dur);
             let body = Rect::from_min_max(pos2(x0, r.rect.min.y + 1.0), pos2(x1.max(x0 + 1.0), r.rect.max.y - 1.0));
             draw_clip(app, ctx, &p, body, it, r.kind, selection.contains(&it.id), &t, rate);
+            if beat_overrides.is_some_and(|o| o.contains_key(&it.id)) {
+                beat::paint_override_pin(app, &p, body, it, &t);
+            }
             if volume_line {
                 super::timeline_volume::paint(&p, body, it);
             }

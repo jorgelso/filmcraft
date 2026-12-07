@@ -1233,6 +1233,7 @@ fn engine_toggle(session: &filmcraft_engine::Session, id: &str) -> Option<bool> 
         "sequence.showThroughEdits" => st.show_through_edits,
         "markers.rippleSequenceMarkers" => st.ripple_sequence_markers,
         "markers.copyPasteIncludesSequenceMarkers" => st.copy_paste_sequence_markers,
+        "beatSync.enable" => session.active_sequence().and_then(|q| q.beat_sync.as_ref()).is_some_and(|b| b.enabled),
         _ => return None,
     })
 }
