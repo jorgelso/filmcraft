@@ -1075,9 +1075,7 @@ impl Session {
     pub fn edit<R>(&mut self, label: &str, f: impl FnOnce(&mut Project, &mut EditorState) -> Result<R>) -> Result<R> {
         let mut p = (*self.project).clone();
         let mut st = self.state.clone();
-        let locks = beat_sync::suspend_sync_locks(&mut p, label);
         let r = f(&mut p, &mut st)?;
-        beat_sync::restore_sync_locks(&self.project, &mut p, locks);
         self.refuse_self_nesting(&p)?;
         self.drop_orphan_transitions(&mut p);
         beat_sync::relayout(&self.project, &mut p)?;
@@ -1105,9 +1103,7 @@ impl Session {
         }
         let mut p = (*self.project).clone();
         let mut st = self.state.clone();
-        let locks = beat_sync::suspend_sync_locks(&mut p, label);
         let r = f(&mut p, &mut st)?;
-        beat_sync::restore_sync_locks(&self.project, &mut p, locks);
         self.refuse_self_nesting(&p)?;
         self.drop_orphan_transitions(&mut p);
         beat_sync::relayout(&self.project, &mut p)?;

@@ -2791,6 +2791,7 @@ fn build() -> Vec<CommandSpec> {
             let r = in_out_range(s)?;
             let tg = s.targeting().targeted;
             let cut = s.edit_sequence("Lift", |q, ctx, st| {
+                crate::beat_sync::refuse_range_cut(q, "Lift")?;
                 let cut = cut_range(q, &tg, r, ctx, st.copy_paste_sequence_markers);
                 edit::lift(q, &tg, r, ctx);
                 Ok(cut)
@@ -2802,6 +2803,7 @@ fn build() -> Vec<CommandSpec> {
             let r = in_out_range(s)?;
             let tg = s.targeting().targeted;
             let cut = s.edit_sequence("Extract", |q, ctx, st| {
+                crate::beat_sync::refuse_range_cut(q, "Extract")?;
                 let cut = cut_range(q, &tg, r, ctx, st.copy_paste_sequence_markers);
                 edit::extract(q, &tg, r, ctx);
                 if st.ripple_sequence_markers {

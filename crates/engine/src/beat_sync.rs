@@ -14,9 +14,10 @@
 //! The commands only change the settings (and, for `populate`, add clips). Every edit of a
 //! sequence whose Beat Sync is on passes through [`relayout`] (from [`Session::edit`]): the clips of
 //! the Beat Sync track are packed end to end from the offset, photos sized to the beat grid by
-//! `filmcraft_edit::beat`. While Beat Sync is on, edits ripple only the Beat Sync track: the sync
-//! lock of every other track is set aside during the edit ([`suspend_sync_locks`]), so music on
-//! other tracks never moves.
+//! `filmcraft_edit::beat`. While Beat Sync is on, edits ripple only the Beat Sync track
+//! (`Sequence::ripple_rule`): no other track ripples through its sync lock, and the linked
+//! partners of its clips follow them, so music on other tracks never moves. Edits that cut a time
+//! range across tracks (Lift, Extract) are refused ([`refuse_range_cut`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -37,9 +38,6 @@ const MENU: &[&str] = &["Sequence", "Beat Sync"];
 const MAX_POPULATE: usize = 50_000;
 /// Most boundaries one `beatSync.inspect` lists.
 const MAX_BOUNDARIES: usize = 10_000;
-/// Edits that set a track's sync lock themselves: they ripple nothing, and setting the lock aside
-/// around them would undo what they set.
-const KEEPS_SYNC_LOCKS: &[&str] = &["Track Settings", "Caption Track Settings"];
 
 fn spec(id: &'static str, label: &'static str, menu: &'static [&'static str], params: &'static str, enabled: Enabled, run: Run) -> CommandSpec {
     CommandSpec { id, label, menu, shortcut: None, params, enabled, run, journal: true, named: crate::commands::NamedKeys::NONE }
@@ -125,71 +123,23 @@ fn is_photo(p: &Project, item: ItemId) -> bool {
     matches!(p.item(item).map(|i| &i.kind), Some(ItemKind::Media(m)) if matches!(m.info.kind, filmcraft_media::MediaKind::Still))
 }
 
-/// Sync locks set aside by [`suspend_sync_locks`]: per sequence, the tracks whose lock was on
-/// (`true` = a caption track).
-pub(crate) struct SuspendedLocks(Vec<(ItemId, Vec<(TrackId, bool)>)>);
-
-/// Rule 8: before an edit runs, turn off the sync lock of every track but the Beat Sync track in
-/// each sequence whose Beat Sync is on, so the edit ripples only that track. [`restore_sync_locks`]
-/// turns them back on afterwards. Sequences without Beat Sync cost one field check.
-pub(crate) fn suspend_sync_locks(p: &mut Project, label: &str) -> SuspendedLocks {
-    if KEEPS_SYNC_LOCKS.contains(&label) {
-        return SuspendedLocks(Vec::new());
+/// Lift, Extract and the other edits that cut a time range across tracks are refused while Beat
+/// Sync is on: they would cut the music on other tracks, or leave the partners of the clips they
+/// cut behind.
+pub(crate) fn refuse_range_cut(q: &Sequence, what: &str) -> Result<()> {
+    if q.beat_sync_track().is_some() {
+        return Err(EngineError::Other(format!(
+            "{what} is not available while Beat Sync is on: it would cut the music on other tracks. Select the clips on the Beat Sync track and delete them instead"
+        )));
     }
-    let mut todo = Vec::new();
-    for (id, it) in &p.items {
-        let ItemKind::Sequence(q) = &it.kind else { continue };
-        let Some((_, beat)) = active(q) else { continue };
-        let beat_id = q.video_tracks[beat].id;
-        let locked = q.all_tracks().any(|t| t.sync_lock && t.id != beat_id) || q.caption_tracks.iter().any(|t| t.sync_lock);
-        if locked {
-            todo.push((*id, beat_id));
-        }
-    }
-    let mut out = Vec::with_capacity(todo.len());
-    for (id, beat_id) in todo {
-        let Some(q) = p.sequence_mut(id) else { continue };
-        let mut tracks = Vec::new();
-        for t in q.all_tracks_mut().filter(|t| t.sync_lock && t.id != beat_id) {
-            t.sync_lock = false;
-            tracks.push((t.id, false));
-        }
-        for t in q.caption_tracks.iter_mut().filter(|t| t.sync_lock) {
-            t.sync_lock = false;
-            tracks.push((t.id, true));
-        }
-        out.push((id, tracks));
-    }
-    SuspendedLocks(out)
-}
-
-/// Turn back on the sync locks [`suspend_sync_locks`] set aside (tracks the edit added keep their
-/// own). A sequence the edit did not otherwise change gets its unedited copy back, so it is not
-/// treated as changed.
-pub(crate) fn restore_sync_locks(old: &Project, p: &mut Project, locks: SuspendedLocks) {
-    for (id, tracks) in locks.0 {
-        let Some(q) = p.sequence_mut(id) else { continue };
-        for (tid, caption) in tracks {
-            if caption {
-                if let Some(t) = q.caption_track_mut(tid) {
-                    t.sync_lock = true;
-                }
-            } else if let Some(t) = q.track_mut(tid) {
-                t.sync_lock = true;
-            }
-        }
-        if let (Some(ItemKind::Sequence(o)), Some(ItemKind::Sequence(n))) = (old.items.get(&id).map(|i| &i.kind), p.items.get_mut(&id).map(|i| &mut i.kind))
-            && **o == **n
-        {
-            *n = o.clone();
-        }
-    }
+    Ok(())
 }
 
 /// Lay out every sequence of `new` with Beat Sync on that the edit from `old` changed (rules 5 to
-/// 7): detect photo durations the edit changed (overrides), drop overrides of clips that left the
-/// track, pack the track from the offset, move linked clips and transitions along, and check the
-/// result. Running it again on its own output changes nothing.
+/// 7): detect photo durations the edit changed (overrides), rejoin a photo an insert cut in two,
+/// drop overrides of clips that left the track, pack the track from the offset, move linked clips
+/// and transitions along, and check the result. Running it again on its own output changes
+/// nothing.
 pub(crate) fn relayout(old: &Project, new: &mut Project) -> Result<()> {
     let mut todo = Vec::new();
     for (id, it) in &new.items {
@@ -208,13 +158,33 @@ pub(crate) fn relayout(old: &Project, new: &mut Project) -> Result<()> {
         let before = old.sequence(id);
         let Some(q) = new.sequence_mut(id) else { continue };
         lay_out(before, q, &photos)?;
-        if let Err(e) = q.check()
-            && before.is_none_or(|b| b.check().is_ok())
-        {
-            return Err(EngineError::Other(format!("Beat Sync could not lay out the sequence: {e}")));
+        if q.check().is_err() && before.is_none_or(|b| b.check().is_ok()) {
+            return Err(EngineError::Other(format!("Beat Sync could not lay out the sequence: {}", why_invalid(before, q))));
         }
     }
     Ok(())
+}
+
+/// What makes the laid-out `q` invalid, in words: the clips that would overlap, by name, and the
+/// track they are on.
+fn why_invalid(before: Option<&Sequence>, q: &Sequence) -> String {
+    let is_new = |c: ClipId| before.is_none_or(|b| b.find_item(c).is_none());
+    for t in q.all_tracks() {
+        if let Some(w) = t.items.windows(2).find(|w| w[0].end() > w[1].start) {
+            let label = filmcraft_edit::track_label(q, t.id);
+            let mut msg = format!("“{}” would overlap “{}” on {label}", w[0].name, w[1].name);
+            if t.kind == TrackKind::Audio && (is_new(w[0].id) || is_new(w[1].id)) {
+                msg.push_str(": put the new sound on a free audio track, or leave it out");
+            } else if t.kind == TrackKind::Audio {
+                msg.push_str(": move the clip in the way to another track, or unlink the sound from its picture");
+            }
+            return msg;
+        }
+    }
+    match q.check() {
+        Err(e) => e,
+        Ok(()) => "unknown".into(),
+    }
 }
 
 /// Before/after positions of a clip that the layout moved or resized.
@@ -226,31 +196,73 @@ struct Moved {
     new_end: Tick,
 }
 
+fn locked_error(q: &Sequence, track: TrackId) -> EngineError {
+    EngineError::Other(format!("Beat Sync would move clips on the locked track {}: unlock it first", filmcraft_edit::track_label(q, track)))
+}
+
+/// Rule 7 for photos the edit cut in two: `(index of the photo, index of its new right piece,
+/// the photo's duration before the edit)` per cut, indices into `track.items`. A cut whose
+/// pieces stay side by side is a razor (both pieces keep their lengths); one with other clips put
+/// between the pieces is an insert into the photo, which is rejoined (the right piece goes, the
+/// photo gets its length back) with the inserted clips after it.
+fn split_photos(track: &filmcraft_project::Track, was: &HashMap<ClipId, (Tick, Tick)>, photos: &HashSet<ItemId>) -> Vec<(usize, usize, Tick)> {
+    let mut out = Vec::new();
+    let mut taken: HashSet<usize> = HashSet::new();
+    for (k, p) in track.items.iter().enumerate() {
+        let Some(&(_, d)) = was.get(&p.id) else { continue };
+        if !photos.contains(&p.item) || p.duration >= d {
+            continue;
+        }
+        let piece = track
+            .items
+            .iter()
+            .enumerate()
+            .skip(k + 1)
+            .find(|(j, n)| !taken.contains(j) && !was.contains_key(&n.id) && n.item == p.item && n.duration + p.duration == d);
+        if let Some((j, _)) = piece {
+            taken.insert(j);
+            out.push((k, j, d));
+        }
+    }
+    out
+}
+
 fn lay_out(before: Option<&Sequence>, q: &mut Sequence, photos: &HashSet<ItemId>) -> Result<()> {
     let Some((sync, beat)) = active(q) else { return Ok(()) };
     let mut sync = sync.clone();
     let rate = q.settings.frame_rate;
     let beat_id = q.video_tracks[beat].id;
+    let beat_locked = q.video_tracks[beat].locked;
     // (start, duration) before the edit, of the clips that were on the Beat Sync track
     let was: HashMap<ClipId, (Tick, Tick)> =
         before.and_then(|b| b.track(beat_id)).map(|t| t.items.iter().map(|i| (i.id, (i.start, i.duration))).collect()).unwrap_or_default();
     let track = &mut q.video_tracks[beat];
     track.items.sort_by_key(|i| i.start);
-    // rule 7: a photo the edit resized keeps its new duration; so does a new piece of a photo
-    // that a razor cut from it
-    let mut shrank: HashSet<ItemId> = HashSet::new();
-    for i in track.items.iter().filter(|i| photos.contains(&i.item)) {
+    let mut settled: HashSet<ClipId> = HashSet::new();
+    let mut dropped: HashSet<ClipId> = HashSet::new();
+    for (k, j, d) in split_photos(track, &was, photos) {
+        let (p, n) = (track.items[k].id, track.items[j].id);
+        if j == k + 1 && track.items[k].end() == track.items[j].start {
+            // a razor: both pieces keep their lengths
+            sync.overrides.insert(p, track.items[k].duration);
+            sync.overrides.insert(n, track.items[j].duration);
+        } else {
+            // an insert into the photo: rejoin it
+            track.items[k].duration = d;
+            dropped.insert(n);
+        }
+        settled.insert(p);
+    }
+    if !dropped.is_empty() {
+        track.items.retain(|i| !dropped.contains(&i.id));
+    }
+    // rule 7: a photo the edit resized keeps its new duration
+    for i in track.items.iter().filter(|i| photos.contains(&i.item) && !settled.contains(&i.id)) {
         if let Some(&(_, d)) = was.get(&i.id)
             && d != i.duration
         {
             sync.overrides.insert(i.id, i.duration);
-            if i.duration < d {
-                shrank.insert(i.item);
-            }
         }
-    }
-    for i in track.items.iter().filter(|i| photos.contains(&i.item) && !was.contains_key(&i.id) && shrank.contains(&i.item)) {
-        sync.overrides.insert(i.id, i.duration);
     }
     let on_track: HashSet<ClipId> = track.items.iter().filter(|i| photos.contains(&i.item)).map(|i| i.id).collect();
     sync.overrides.retain(|c, _| on_track.contains(c));
@@ -285,8 +297,11 @@ fn lay_out(before: Option<&Sequence>, q: &mut Sequence, photos: &HashSet<ItemId>
         i.start = start;
         i.duration = dur;
     }
-    if !moved.is_empty() {
+    if !moved.is_empty() || !dropped.is_empty() {
         follow(track, &moved);
+    }
+    if beat_locked && (!moved.is_empty() || !dropped.is_empty()) {
+        return Err(locked_error(q, beat_id));
     }
     q.beat_sync = Some(sync);
     if links.is_empty() {
@@ -304,9 +319,9 @@ fn lay_out(before: Option<&Sequence>, q: &mut Sequence, photos: &HashSet<ItemId>
         })
         .unwrap_or_default();
     // rule 6: linked clips on other tracks stay in step with their clip. One the edit left where it
-    // was keeps its offset from the clip from before the edit (an edit that rippled only the Beat
-    // Sync track moved the clip without it); one the edit moved moves as far as the layout moved
-    // its clip.
+    // was keeps its offset from the clip from before the edit; one the edit moved (with its clip)
+    // moves as far as the layout moved its clip.
+    let mut locked: Option<TrackId> = None;
     for t in q.all_tracks_mut().filter(|t| t.id != beat_id) {
         let mut shifted: HashMap<ClipId, Moved> = HashMap::new();
         for i in &mut t.items {
@@ -316,15 +331,25 @@ fn lay_out(before: Option<&Sequence>, q: &mut Sequence, photos: &HashSet<ItemId>
                 _ => i.start + (clip_laid - clip_edited),
             };
             if target != i.start {
+                if t.locked {
+                    locked = Some(t.id);
+                    break;
+                }
                 let d = target - i.start;
                 shifted.insert(i.id, Moved { start: i.start, end: i.end(), new_start: target, new_end: i.end() + d });
                 i.start = target;
             }
         }
+        if locked.is_some() {
+            break;
+        }
         if !shifted.is_empty() {
             t.items.sort_by_key(|i| i.start);
             follow(t, &shifted);
         }
+    }
+    if let Some(t) = locked {
+        return Err(locked_error(q, t));
     }
     Ok(())
 }
@@ -656,12 +681,7 @@ fn populate(s: &mut Session, p: &Value) -> Result<Value> {
         st.selection = clips.clone();
         Ok(clips)
     });
-    let added = added.map_err(|e| match e {
-        EngineError::Other(m) if m.starts_with("Beat Sync could not lay out") => {
-            EngineError::Other(format!("{m}. The items' sound would overlap other clips: patch the source audio to a free track, or pass \"audio\": false"))
-        }
-        e => e,
-    })?;
+    let added = added?;
     Ok(json!({"clips": added.iter().map(|c| c.0).collect::<Vec<_>>()}))
 }
 

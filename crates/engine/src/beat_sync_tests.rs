@@ -384,3 +384,137 @@ fn a_dynamic_trim_of_a_photo_commits_laid_out_as_one_step() {
     assert_eq!(v1(&f.s)[0], (photo, start, end, true));
     assert!(overrides(&f.s).is_empty());
 }
+
+fn snapshot(s: &Session) -> String {
+    serde_json::to_string(&*s.project).unwrap()
+}
+
+fn a1(s: &Session) -> Vec<(ClipId, Tick)> {
+    s.active_sequence().unwrap().audio_tracks[0].items.iter().map(|i| (i.id, i.start)).collect()
+}
+
+/// The photos, the movie (sound on A1), more photos; and an unlinked sound effect on A1 well after
+/// all of it. Returns the effect's clip.
+fn with_effect_on_a1(f: &mut Fixture) -> ClipId {
+    f.s.execute("beatSync.populate", json!({"items": list(&[f.photos[0], f.movie, f.photos[1], f.photos[2]])})).unwrap();
+    let end = v1(&f.s).last().unwrap().2;
+    let r = f.s.execute("timeline.place", json!({"item": f.movie.0, "track": "A1", "time": end.0 + TICKS_PER_SECOND})).unwrap();
+    ClipId(r["clips"][0].as_u64().unwrap())
+}
+
+#[test]
+fn ripple_deleting_a_video_moves_only_its_own_sound_on_its_track() {
+    let mut f = enabled(true);
+    let effect = with_effect_on_a1(&mut f);
+    let at = a1(&f.s).into_iter().find(|c| c.0 == effect).unwrap();
+    let movie = v1(&f.s).iter().find(|c| !c.3).unwrap().0;
+    step(&mut f.s, "edit.rippleDelete", json!({"clips": [movie.0]}));
+    assert_eq!(a1(&f.s), vec![at], "the movie's sound goes with it; the unlinked effect stays put");
+}
+
+#[test]
+fn insert_moving_a_linked_video_leaves_other_sound_alone() {
+    let mut f = enabled(true);
+    let effect = with_effect_on_a1(&mut f);
+    let at = a1(&f.s).into_iter().find(|c| c.0 == effect).unwrap();
+    let movie = v1(&f.s).iter().find(|c| !c.3).unwrap().0;
+    step(&mut f.s, "timeline.move", json!({"moves": [{"clip": movie.0, "track": "V1", "time": 0}], "insert": true}));
+    assert_eq!(ids(&f.s)[0], movie);
+    assert!(a1(&f.s).contains(&at), "the unlinked effect stays put");
+}
+
+#[test]
+fn ripple_edits_off_the_beat_sync_track_are_refused() {
+    let mut f = enabled(true);
+    f.s.execute("beatSync.populate", json!({"items": list(&f.photos)})).unwrap();
+    let music = f.s.active_sequence().unwrap().audio_tracks[1].items[0].id;
+    let before = snapshot(&f.s);
+    for (cmd, p) in [
+        ("edit.rippleDelete", json!({"clips": [music.0]})),
+        ("timeline.trim", json!({"clip": music.0, "edge": "out", "mode": "ripple", "deltaFrames": -5, "linked": false})),
+    ] {
+        let err = f.s.execute(cmd, p).unwrap_err().to_string();
+        assert!(err.contains("only the Beat Sync track ripples"), "{cmd}: {err}");
+        assert_eq!(snapshot(&f.s), before, "{cmd} changes nothing");
+    }
+}
+
+#[test]
+fn range_cuts_and_automate_are_refused() {
+    let mut f = enabled(true);
+    f.s.execute("beatSync.populate", json!({"items": list(&f.photos)})).unwrap();
+    f.s.execute("markers.markIn", json!({"frame": 15})).unwrap();
+    f.s.execute("markers.markOut", json!({"frame": 29})).unwrap();
+    let before = snapshot(&f.s);
+    for cmd in ["sequence.lift", "sequence.extract"] {
+        let err = f.s.execute(cmd, json!({})).unwrap_err().to_string();
+        assert!(err.contains("not available while Beat Sync is on"), "{cmd}: {err}");
+        assert_eq!(snapshot(&f.s), before, "{cmd} leaves the music and the photos alone");
+    }
+    let err = f.s.execute("clip.automateToSequence", json!({"items": list(&f.photos[1..]), "ordering": "selection"})).unwrap_err().to_string();
+    assert!(err.contains("beatSync.populate"), "{err}");
+    assert_eq!(snapshot(&f.s), before);
+}
+
+#[test]
+fn sync_locks_are_kept_as_they_are() {
+    let mut f = enabled(true);
+    f.s.execute("beatSync.populate", json!({"items": list(&f.photos)})).unwrap();
+    let lock = |s: &Session| s.active_sequence().unwrap().audio_tracks[1].sync_lock;
+    f.s.execute("timeline.setTrack", json!({"track": "A2", "syncLock": false})).unwrap();
+    assert!(!lock(&f.s), "turning a sync lock off sticks");
+    f.s.execute("beatSync.setBpm", json!({"bpm": 100.0})).unwrap();
+    assert!(!lock(&f.s));
+    f.s.execute("timeline.setTrack", json!({"track": "A2", "syncLock": true})).unwrap();
+    assert!(lock(&f.s));
+    let seq = f.s.state.active_sequence.unwrap();
+    f.s.state.project_selection = vec![seq];
+    let r = f.s.execute("edit.duplicate", json!({})).unwrap();
+    let copy = ItemId(r["items"][0].as_u64().unwrap());
+    let locks = |q: &filmcraft_project::Sequence| q.all_tracks().map(|t| t.sync_lock).collect::<Vec<_>>();
+    assert_eq!(locks(f.s.project.sequence(copy).unwrap()), locks(f.s.project.sequence(seq).unwrap()), "a duplicate keeps the sync locks");
+}
+
+#[test]
+fn a_layout_that_would_move_a_locked_track_is_refused() {
+    for track in ["V1", "A1"] {
+        let mut f = enabled(true);
+        f.s.execute("beatSync.populate", json!({"items": list(&[f.photos[0], f.movie])})).unwrap();
+        f.s.execute("timeline.setTrack", json!({"track": track, "locked": true})).unwrap();
+        let before = snapshot(&f.s);
+        let err = f.s.execute("beatSync.setBpm", json!({"bpm": 60.0})).unwrap_err().to_string();
+        assert!(err.contains("unlock"), "{track}: {err}");
+        assert_eq!(snapshot(&f.s), before, "{track}: nothing moves");
+    }
+}
+
+#[test]
+fn inserting_into_a_photo_puts_the_insert_after_it() {
+    let mut f = enabled(true);
+    f.s.execute("beatSync.setBpm", json!({"bpm": 30.0})).unwrap();
+    f.s.execute("beatSync.populate", json!({"items": list(&[f.photos[0], f.photos[1]])})).unwrap();
+    let order = ids(&f.s);
+    f.s.execute("source.open", json!({"item": f.photos[2].0})).unwrap();
+    // the middle of the first photo (2 s long at 30 BPM)
+    f.s.set_playhead(Tick(TICKS_PER_SECOND));
+    step(&mut f.s, "source.insert", json!({}));
+    let got = ids(&f.s);
+    assert_eq!(got.len(), 3, "the photo is not cut in two: {got:?}");
+    assert_eq!((got[0], got[2]), (order[0], order[1]), "the inserted photo lands right after the one it was dropped into");
+    assert!(overrides(&f.s).is_empty(), "and nobody gets a length of their own");
+}
+
+#[test]
+fn overlap_errors_name_the_clips() {
+    let mut f = enabled(true);
+    f.s.execute("beatSync.populate", json!({"items": list(&[f.photos[0], f.movie])})).unwrap();
+    // a sound effect on A1 right after the movie's sound: a photo in front pushes the sound into it
+    let end = v1(&f.s).last().unwrap().2;
+    f.s.execute("timeline.place", json!({"item": f.movie.0, "track": "A1", "time": end.0})).unwrap();
+    let before = snapshot(&f.s);
+    let err = f.s.execute("beatSync.populate", json!({"items": list(&[f.photos[1]]), "at": 0, "audio": false})).unwrap_err().to_string();
+    let name = &f.s.project.item(f.movie).unwrap().name;
+    assert!(err.contains(&format!("“{name}”")) && err.contains("A1"), "{err}");
+    assert!(!err.contains("ClipId") && !err.contains("new sound"), "no ids, and no advice about sound this call did not add: {err}");
+    assert_eq!(snapshot(&f.s), before);
+}

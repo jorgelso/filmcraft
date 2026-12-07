@@ -1262,6 +1262,11 @@ fn automate_to_sequence(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "ordering: sort|selection, placement: sequentially|unnumberedMarkers, method: insert|overwrite"));
     }
     let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    // it opens room and then places into it as separate edits, and Beat Sync closes the room in
+    // between: refused rather than half done
+    if q.beat_sync_track().is_some() {
+        return Err(EngineError::Other("Automate to Sequence is not available while Beat Sync is on: add the items with beatSync.populate instead".into()));
+    }
     let rate = q.settings.frame_rate;
     let fd = rate.frame_duration();
     let mut items: Vec<ItemId> = match p.get("items").and_then(Value::as_array) {
@@ -1334,8 +1339,9 @@ fn automate_to_sequence(s: &mut Session, p: &Value) -> Result<Value> {
         let dests: Vec<_> = [vdest, adest].into_iter().flatten().collect();
         s.edit_sequence("Automate to Sequence", |q, ctx, _| {
             let mut links = std::collections::HashMap::new();
+            let rule = q.ripple_rule();
             for t in q.video_tracks.iter_mut().chain(q.audio_tracks.iter_mut()) {
-                if !t.locked && (t.sync_lock || dests.contains(&t.id)) {
+                if !t.locked && (rule.sync_ripples(t) || dests.contains(&t.id)) {
                     filmcraft_edit::insert_track_gap(t, first, len, ctx, &mut links);
                 }
             }

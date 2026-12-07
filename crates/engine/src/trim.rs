@@ -332,6 +332,7 @@ pub fn to_playhead(s: &mut Session, p: &Value) -> Result<Value> {
         (false, false) => "Trim Previous Edit to Playhead",
     };
     s.edit_sequence(label, |q, ctx, _| {
+        crate::beat_sync::refuse_range_cut(q, label)?;
         if ripple {
             filmcraft_edit::extract(q, &tracks, range, ctx);
         } else {

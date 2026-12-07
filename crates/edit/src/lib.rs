@@ -25,9 +25,9 @@ pub mod through;
 pub mod transcript;
 pub mod transitions;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use filmcraft_project::{ClipId, ItemId, Sequence, Track, TrackId, TrackItem, Transition, TransitionAlign, TransitionId};
+use filmcraft_project::{ClipId, ItemId, RippleRule, Sequence, Track, TrackId, TrackItem, Transition, TransitionAlign, TransitionId};
 use filmcraft_time::{Tick, TimeRange};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -196,6 +196,77 @@ pub fn remove_orphan_transitions(track: &mut Track) {
     });
 }
 
+/// Beat Sync: where the linked clips of the Beat Sync track, and their partners on other tracks,
+/// start before an edit. [`partners_follow`] then moves each partner the edit left in place as far
+/// as its clip moved, so a track that holds only partners never ripples.
+pub struct BeatPartners {
+    beat: TrackId,
+    clips: HashMap<ClipId, Tick>,
+    partners: HashMap<ClipId, Tick>,
+}
+
+/// [`BeatPartners`] of `seq`, while Beat Sync is on (`None` otherwise, at the cost of a field check).
+pub fn beat_partners(seq: &Sequence) -> Option<BeatPartners> {
+    let beat = seq.beat_sync_track()?;
+    let t = seq.track(beat)?;
+    let clips: HashMap<ClipId, Tick> = t.items.iter().filter(|i| i.link.is_some()).map(|i| (i.id, i.start)).collect();
+    let links: HashSet<u64> = t.items.iter().filter_map(|i| i.link).collect();
+    let partners = if links.is_empty() {
+        HashMap::new()
+    } else {
+        seq.all_tracks()
+            .filter(|x| x.id != beat)
+            .flat_map(|x| &x.items)
+            .filter(|i| i.link.is_some_and(|l| links.contains(&l)))
+            .map(|i| (i.id, i.start))
+            .collect()
+    };
+    Some(BeatPartners { beat, clips, partners })
+}
+
+/// Move the partners on other (unlocked) tracks of the Beat Sync track clips that moved since
+/// `snap`, by as much as their clip moved. Partners the edit itself moved, and everything else on
+/// those tracks, stay where they are.
+pub fn partners_follow(seq: &mut Sequence, snap: &BeatPartners) {
+    let Some(t) = seq.track(snap.beat) else { return };
+    let mut shift: HashMap<u64, Tick> = HashMap::new();
+    for i in &t.items {
+        if let (Some(l), Some(&was)) = (i.link, snap.clips.get(&i.id))
+            && i.start != was
+        {
+            shift.entry(l).or_insert(i.start - was);
+        }
+    }
+    if shift.is_empty() {
+        return;
+    }
+    for tr in seq.all_tracks_mut().filter(|x| x.id != snap.beat && !x.locked) {
+        let mut moved = false;
+        for i in &mut tr.items {
+            if let Some(d) = i.link.and_then(|l| shift.get(&l))
+                && snap.partners.get(&i.id) == Some(&i.start)
+            {
+                i.start += *d;
+                moved = true;
+            }
+        }
+        if moved {
+            tr.sort();
+        }
+    }
+}
+
+/// While Beat Sync is on, only the Beat Sync track ripples: a ripple edit that does not touch it
+/// is refused rather than done without rippling.
+fn beat_ripple_allowed(rule: &RippleRule, touches_beat: bool) -> Result<()> {
+    if rule.beat.is_some() && !touches_beat {
+        return Err(EditError::Other(
+            "while Beat Sync is on, only the Beat Sync track ripples: edit clips on other tracks without rippling (overwrite, delete, regular trim)".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Where a transition sits: the incoming clip's start, or the outgoing clip's end for a fade to nothing.
 fn transition_anchor(track: &Track, tr: &Transition) -> Option<Tick> {
     match (tr.from, tr.to) {
@@ -344,14 +415,20 @@ pub fn insert(seq: &mut Sequence, placements: Vec<(TrackId, TrackItem)>, ctx: &m
     let at = placements.iter().map(|p| p.1.start).min().unwrap_or_default();
     let dur = placements.iter().map(|p| p.1.end()).max().unwrap_or_default() - at;
     let targets: Vec<TrackId> = placements.iter().map(|p| p.0).collect();
+    let rule = seq.ripple_rule();
+    beat_ripple_allowed(&rule, rule.beat.is_some_and(|b| targets.contains(&b)))?;
+    let snap = beat_partners(seq);
     let mut links = HashMap::new();
     for t in seq.all_tracks_mut() {
-        if !t.locked && (targets.contains(&t.id) || t.sync_lock) {
+        if !t.locked && ((targets.contains(&t.id) && rule.target_ripples(t.id)) || rule.sync_ripples(t)) {
             insert_track_gap(t, at, dur, ctx, &mut links);
         }
     }
-    for ct in seq.caption_tracks.iter_mut().filter(|c| !c.locked && c.sync_lock) {
+    for ct in seq.caption_tracks.iter_mut().filter(|c| !c.locked && rule.caption_ripples(c)) {
         captions::insert_gap(ct, at, dur, ctx);
+    }
+    if let Some(snap) = &snap {
+        partners_follow(seq, snap);
     }
     let mut ids = Vec::new();
     for (tid, item) in placements {
@@ -412,14 +489,15 @@ pub fn lift(seq: &mut Sequence, tracks: &[TrackId], range: TimeRange, ctx: &mut 
 pub fn extract(seq: &mut Sequence, tracks: &[TrackId], range: TimeRange, ctx: &mut EditCtx) -> Vec<ClipId> {
     let mut links = HashMap::new();
     let mut removed = Vec::new();
+    let rule = seq.ripple_rule();
     for tr in seq.all_tracks_mut() {
-        if tr.locked || !(tracks.contains(&tr.id) || tr.sync_lock) {
+        if tr.locked || !(tracks.contains(&tr.id) || rule.sync_ripples(tr)) {
             continue;
         }
         removed.extend(clear_track_range(tr, range, ctx, &mut links));
         shift_track_from(tr, range.end(), -range.duration);
     }
-    for ct in seq.caption_tracks.iter_mut().filter(|c| !c.locked && c.sync_lock) {
+    for ct in seq.caption_tracks.iter_mut().filter(|c| !c.locked && rule.caption_ripples(c)) {
         captions::extract_range(ct, range);
     }
     removed
@@ -447,8 +525,10 @@ pub fn delete_items(seq: &mut Sequence, items: &[ClipId]) -> usize {
 /// closing each one's own range would move the tracks twice. Locked tracks lose nothing and do
 /// not count.
 fn ripple_delete_spans(seq: &Sequence, items: &[ClipId]) -> Vec<TimeRange> {
+    let rule = seq.ripple_rule();
     let (mut deleted, mut kept) = (Vec::new(), Vec::new());
-    for tr in seq.all_tracks().filter(|t| !t.locked && t.items.iter().any(|i| items.contains(&i.id))) {
+    // while Beat Sync is on only the Beat Sync track closes up (partners elsewhere just go)
+    for tr in seq.all_tracks().filter(|t| !t.locked && rule.target_ripples(t.id) && t.items.iter().any(|i| items.contains(&i.id))) {
         for i in &tr.items {
             if items.contains(&i.id) { deleted.push(i.range()) } else { kept.push(i.range()) }
         }
@@ -504,6 +584,9 @@ pub fn ripple_delete_items(seq: &mut Sequence, items: &[ClipId]) -> Result<Vec<T
         let (tid, _) = seq.find_item(*c).ok_or(EditError::NoItem(*c))?;
         affected.push(tid);
     }
+    let rule = seq.ripple_rule();
+    beat_ripple_allowed(&rule, rule.beat.is_some_and(|b| affected.contains(&b)))?;
+    let snap = beat_partners(seq);
     let spans = ripple_delete_spans(seq, items);
     if spans.is_empty() && !items.is_empty() {
         let locked = affected.iter().all(|t| seq.track(*t).is_some_and(|tr| tr.locked));
@@ -517,8 +600,8 @@ pub fn ripple_delete_items(seq: &mut Sequence, items: &[ClipId]) -> Result<Vec<T
             if tr.locked {
                 continue;
             }
-            let on_affected = affected.contains(&tr.id);
-            if !on_affected && !tr.sync_lock {
+            let on_affected = affected.contains(&tr.id) && rule.target_ripples(tr.id);
+            if !on_affected && !rule.sync_ripples(tr) {
                 continue;
             }
             if !on_affected && !track_range_empty(tr, *span) {
@@ -526,9 +609,12 @@ pub fn ripple_delete_items(seq: &mut Sequence, items: &[ClipId]) -> Result<Vec<T
             }
             shift_track_from(tr, span.end(), -span.duration);
         }
-        for ct in work.caption_tracks.iter_mut().filter(|c| !c.locked && c.sync_lock) {
+        for ct in work.caption_tracks.iter_mut().filter(|c| !c.locked && rule.caption_ripples(c)) {
             captions::extract_range(ct, *span);
         }
+    }
+    if let Some(snap) = &snap {
+        partners_follow(&mut work, snap);
     }
     *seq = work;
     Ok(spans)
@@ -537,9 +623,10 @@ pub fn ripple_delete_items(seq: &mut Sequence, items: &[ClipId]) -> Result<Vec<T
 /// Close the gap containing `t` on a track (Ripple Delete on a gap).
 pub fn close_gap(seq: &mut Sequence, track: TrackId, t: Tick) -> Result<()> {
     let gap = closable_gap(seq, track, t)?;
+    let rule = seq.ripple_rule();
     let mut work = seq.clone();
     for tr in work.all_tracks_mut() {
-        if tr.locked || (tr.id != track && !tr.sync_lock) {
+        if tr.locked || (tr.id != track && !rule.sync_ripples(tr)) {
             continue;
         }
         shift_track_from(tr, gap.end(), -gap.duration);
@@ -557,13 +644,15 @@ pub fn closable_gap(seq: &Sequence, track: TrackId, t: Tick) -> Result<TimeRange
         // the other tracks would move while this one stayed put
         return Err(EditError::Locked);
     }
+    let rule = seq.ripple_rule();
+    beat_ripple_allowed(&rule, rule.beat == Some(track))?;
     if tr.item_at(t).is_some() {
         return Err(EditError::Nothing);
     }
     let prev_end = tr.items.iter().filter(|i| i.end() <= t).map(|i| i.end()).max().unwrap_or(Tick::ZERO);
     let next_start = tr.items.iter().filter(|i| i.start > t).map(|i| i.start).min().ok_or(EditError::Nothing)?;
     let gap = TimeRange::from_bounds(prev_end, next_start);
-    if let Some(tr) = seq.all_tracks().find(|tr| tr.id != track && !tr.locked && tr.sync_lock && !track_range_empty(tr, gap)) {
+    if let Some(tr) = seq.all_tracks().find(|tr| tr.id != track && !tr.locked && rule.sync_ripples(tr) && !track_range_empty(tr, gap)) {
         return Err(EditError::SyncLockConflict(track_label(seq, tr.id)));
     }
     Ok(gap)
@@ -819,6 +908,9 @@ pub fn trim(seq: &mut Sequence, clip: ClipId, edge: Edge, mode: TrimMode, delta:
         move_edge(it, edge, d, mode == TrimMode::Regular);
     }
     if mode == TrimMode::Ripple {
+        let rule = seq.ripple_rule();
+        beat_ripple_allowed(&rule, rule.beat == Some(tid))?;
+        let snap = beat_partners(seq);
         let (at, shift) = match edge {
             Edge::In => (old_start + Tick(1), -d),
             Edge::Out => (old_end, d),
@@ -827,7 +919,7 @@ pub fn trim(seq: &mut Sequence, clip: ClipId, edge: Edge, mode: TrimMode, delta:
             if tr.locked {
                 continue;
             }
-            if tr.id == tid || tr.sync_lock {
+            if tr.id == tid || rule.sync_ripples(tr) {
                 // the stretch that closes: a shorter head takes it from just after the cut, a
                 // shorter tail from just before it
                 let closing = if edge == Edge::In { TimeRange::new(old_start, -shift) } else { TimeRange::new(at + shift, -shift) };
@@ -844,6 +936,9 @@ pub fn trim(seq: &mut Sequence, clip: ClipId, edge: Edge, mode: TrimMode, delta:
                 }
                 tr.sort();
             }
+        }
+        if let Some(snap) = &snap {
+            partners_follow(&mut work, snap);
         }
         transitions_follow_cuts(seq, &mut work);
     } else {
@@ -901,13 +996,18 @@ pub fn ripple_trim_group(seq: &mut Sequence, clips: &[ClipId], edge: Edge, delta
         origins.iter().find(|(t, _)| *t == tid).map(|o| o.1).unwrap_or_default()
     };
     let shift = if edge == Edge::In { -d } else { d };
-    // where the shift starts on each track that ripples: the members' tracks and the sync-locked ones
+    let rule = seq.ripple_rule();
+    beat_ripple_allowed(&rule, rule.beat.is_some_and(|b| origins.iter().any(|o| o.0 == b)))?;
+    let snap = beat_partners(seq);
+    // where the shift starts on each track that ripples: the members' tracks and the sync-locked
+    // ones (while Beat Sync is on, only its track: the partners elsewhere follow their clips)
     let rippling: Vec<(TrackId, Tick, bool)> = work
         .all_tracks()
         .filter(|tr| !tr.locked)
         .filter_map(|tr| match origins.iter().find(|(t, _)| *t == tr.id) {
-            Some(o) => Some((tr.id, o.1, true)),
-            None => tr.sync_lock.then_some((tr.id, main_from, false)),
+            Some(o) if rule.target_ripples(tr.id) => Some((tr.id, o.1, true)),
+            Some(_) => None,
+            None => rule.sync_ripples(tr).then_some((tr.id, main_from, false)),
         })
         .collect();
     // A split edit: the linked partner of a later clip can start before the shift does and reach
@@ -961,6 +1061,9 @@ pub fn ripple_trim_group(seq: &mut Sequence, clips: &[ClipId], edge: Edge, delta
         if tr.items.first().is_some_and(|i| i.start < Tick::ZERO) || tr.items.windows(2).any(|w| w[0].end() > w[1].start) {
             return Err(EditError::SyncLockConflict(track_label(seq, tr.id)));
         }
+    }
+    if let Some(snap) = &snap {
+        partners_follow(&mut work, snap);
     }
     transitions_follow_cuts(seq, &mut work);
     work.check().map_err(EditError::Other)?;
@@ -1238,12 +1341,15 @@ pub fn set_speed_group(seq: &mut Sequence, clips: &[ClipId], speed: f64, reverse
     let main_from = origins.first().map(|o| o.1).unwrap_or_default();
     let shift = origins.iter().map(|o| o.2).max().unwrap_or_default();
     if ripple && shift != Tick::ZERO {
+        let rule = seq.ripple_rule();
+        beat_ripple_allowed(&rule, rule.beat.is_some_and(|b| origins.iter().any(|o| o.0 == b)))?;
+        let snap = beat_partners(seq);
         for tr in work.all_tracks_mut() {
             if tr.locked {
                 continue;
             }
-            let member = origins.iter().find(|o| o.0 == tr.id).map(|o| o.1);
-            if member.is_none() && !tr.sync_lock {
+            let member = origins.iter().find(|o| o.0 == tr.id && rule.target_ripples(tr.id)).map(|o| o.1);
+            if member.is_none() && !rule.sync_ripples(tr) {
                 continue;
             }
             let from = member.unwrap_or(main_from);
@@ -1255,6 +1361,9 @@ pub fn set_speed_group(seq: &mut Sequence, clips: &[ClipId], speed: f64, reverse
                 }
             }
             tr.sort();
+        }
+        if let Some(snap) = &snap {
+            partners_follow(&mut work, snap);
         }
     }
     if ripple {
