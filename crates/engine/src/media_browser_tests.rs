@@ -208,8 +208,7 @@ fn import_the_selection_and_open_in_source() {
     let r = s.execute("mediaBrowser.import", json!({})).unwrap();
     assert_eq!(r["items"].as_array().unwrap().len(), 2, "{r}");
     assert_eq!(s.project.items.len(), 2);
-    // undoable like any import
-    s.execute("edit.undo", json!({})).unwrap();
+    // undoable like any import, both files in one step
     s.execute("edit.undo", json!({})).unwrap();
     assert!(s.project.items.is_empty());
     // File ▸ Import from Media Browser uses the selection too
@@ -240,9 +239,12 @@ fn importing_a_folder_mirrors_its_sub_folders_as_bins() {
         fs.files.get_mut().unwrap().insert(f.into(), wav.clone());
     }
     let mut s = Session::new(Arc::new(fs));
+    let steps = s.history.undo.len();
     let r = s.execute("mediaBrowser.import", json!({"paths": ["/Shoot"]})).unwrap();
     assert_eq!(r["items"].as_array().unwrap().len(), 4, "{r}");
     assert_eq!(r["bins"].as_array().unwrap().len(), 3, "{r}");
+    // the bins and every file are one undo step
+    assert_eq!(s.history.undo.len(), steps + 1);
     let tree = |b: &filmcraft_project::Bin| -> Vec<String> {
         b.children
             .iter()

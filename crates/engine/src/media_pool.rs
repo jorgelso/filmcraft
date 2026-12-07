@@ -16,6 +16,9 @@
 //!   would take turns on one decoder, seeking it back and forth between their frames.
 //! - Paths that came from a document (the project file, a template, an interchange file) are
 //!   opened through [`crate::doc_path`] ([`MediaPool::follow`]); a refused one renders as missing.
+//! - Decoded still pictures are held up to [`STILL_CACHE_BYTES`] in all: past that the least
+//!   recently used still source is dropped and opened again from its file on next use, so a
+//!   project of thousands of photos does not keep every one of them decoded.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -68,6 +71,75 @@ pub struct MediaPool {
     /// Media and proxy paths that came from a document, with that document's path (see
     /// [`Self::follow`]).
     stored: RwLock<HashMap<String, Option<PathBuf>>>,
+    /// The decoded still sources in `sources`, for evicting the least recently used.
+    stills: Mutex<StillCache>,
+}
+
+/// Most bytes of decoded still pictures [`MediaPool`] keeps (as each source reports them,
+/// [`MediaSource::held_bytes`]). 1 GiB holds about ten 24-megapixel photos: enough for
+/// every still a frame or a transition between two of them draws, while a project of a thousand
+/// photos (about 96 GB decoded) stays within a desktop's, or a browser tab's, memory.
+pub const STILL_CACHE_BYTES: u64 = 1 << 30;
+
+/// Byte accounting of the pool's decoded still sources, least recently used first out.
+#[derive(Default)]
+struct StillCache {
+    /// Per item: its estimated decoded bytes and when it was last used.
+    held: HashMap<ItemId, (u64, u64)>,
+    total: u64,
+    clock: u64,
+    /// The byte limit: [`STILL_CACHE_BYTES`] unless a test lowers it.
+    limit: u64,
+}
+
+impl StillCache {
+    fn new() -> Self {
+        Self { limit: STILL_CACHE_BYTES, ..Self::default() }
+    }
+
+    fn forget(&mut self, item: ItemId) {
+        if let Some((bytes, _)) = self.held.remove(&item) {
+            self.total = self.total.saturating_sub(bytes);
+        }
+    }
+
+    fn touch(&mut self, item: ItemId) {
+        self.clock += 1;
+        let now = self.clock;
+        if let Some(e) = self.held.get_mut(&item) {
+            e.1 = now;
+        }
+    }
+
+    /// Record `item` as holding `bytes` (None: not a decoded still) and return the items to
+    /// evict to get back under the limit, least recently used first. The item just recorded is
+    /// never among them, so a single picture larger than the limit still stays open.
+    fn record(&mut self, item: ItemId, bytes: Option<u64>) -> Vec<ItemId> {
+        self.forget(item);
+        let Some(bytes) = bytes else { return Vec::new() };
+        self.clock += 1;
+        self.held.insert(item, (bytes, self.clock));
+        self.total += bytes;
+        let mut evicted = Vec::new();
+        while self.total > self.limit {
+            let Some(oldest) = self.held.iter().filter(|(id, _)| **id != item).min_by_key(|(_, e)| e.1).map(|(id, _)| *id) else { break };
+            self.forget(oldest);
+            evicted.push(oldest);
+        }
+        evicted
+    }
+}
+
+/// The bytes `src`, cached under `key`, holds when it is a still picture opened from a file
+/// (which can be opened again after an eviction): what the source reports
+/// ([`MediaSource::held_bytes`]; a float picture takes 16 bytes a pixel), else its size at 4
+/// bytes a pixel. Generators and offline slates draw their pictures on demand and are not counted.
+fn still_bytes(key: &str, src: &SharedSource) -> Option<u64> {
+    let info = src.info();
+    if info.kind != filmcraft_media::MediaKind::Still || !key.starts_with("file:") {
+        return None;
+    }
+    src.held_bytes().or_else(|| info.video.as_ref().map(|v| u64::from(v.width) * u64::from(v.height) * 4))
 }
 
 impl Default for MediaPool {
@@ -81,6 +153,7 @@ impl Default for MediaPool {
             failures: Arc::default(),
             openers: RwLock::new(filmcraft_codecs::openers()),
             stored: RwLock::default(),
+            stills: Mutex::new(StillCache::new()),
         }
     }
 }
@@ -170,7 +243,35 @@ impl MediaPool {
 
     /// Cache a source for an item under its [`media_key`].
     pub fn insert_keyed(&self, item: ItemId, key: String, src: SharedSource) {
-        self.sources.write().unwrap_or_else(PoisonError::into_inner).insert(item, CachedSource { key, source: src, reopened_for: None });
+        self.store(item, CachedSource { key, source: src, reopened_for: None });
+    }
+
+    /// Cache `cached` for `item`, keeping the decoded stills within their byte limit
+    /// ([`STILL_CACHE_BYTES`]): the least recently used ones are dropped, to be opened again
+    /// from their files on next use.
+    fn store(&self, item: ItemId, cached: CachedSource) {
+        // an offline slate holds no picture; dropping it would only retry the missing file
+        let offline = self.offline.read().unwrap_or_else(PoisonError::into_inner).contains_key(&item);
+        let bytes = if offline { None } else { still_bytes(&cached.key, &cached.source) };
+        let mut sources = self.sources.write().unwrap_or_else(PoisonError::into_inner);
+        sources.insert(item, cached);
+        let evicted = self.stills.lock().unwrap_or_else(PoisonError::into_inner).record(item, bytes);
+        for id in evicted {
+            sources.remove(&id);
+        }
+    }
+
+    /// Lower the decoded still limit (tests touch more stills than it holds without decoding
+    /// gigabytes).
+    #[cfg(test)]
+    pub(crate) fn set_still_cache_limit(&self, bytes: u64) {
+        self.stills.lock().unwrap_or_else(PoisonError::into_inner).limit = bytes;
+    }
+
+    /// The estimated bytes of the decoded stills held now.
+    #[cfg(test)]
+    pub(crate) fn still_cache_bytes(&self) -> u64 {
+        self.stills.lock().unwrap_or_else(PoisonError::into_inner).total
     }
 
     /// Cache a source opened from `path` for an item.
@@ -186,7 +287,7 @@ impl MediaPool {
     fn cache_file(&self, item: ItemId, path: &str, src: SharedSource, reopened_for: Option<RawSettings>) {
         self.offline.write().unwrap_or_else(PoisonError::into_inner).remove(&item);
         let source = self.unsupported_as_slate(item, path, src);
-        self.sources.write().unwrap_or_else(PoisonError::into_inner).insert(item, CachedSource { key: format!("file:{path}"), source, reopened_for });
+        self.store(item, CachedSource { key: format!("file:{path}"), source, reopened_for });
     }
 
     /// `src` (opened from `path` for `item`) showing the unreadable slate for the frames it
@@ -196,7 +297,12 @@ impl MediaPool {
     }
 
     pub fn remove(&self, item: ItemId) {
-        self.sources.write().unwrap_or_else(PoisonError::into_inner).remove(&item);
+        // the still accounting changes under the sources lock, so a source cached meanwhile is
+        // never left untracked (lock order: sources, then stills)
+        let mut sources = self.sources.write().unwrap_or_else(PoisonError::into_inner);
+        sources.remove(&item);
+        self.stills.lock().unwrap_or_else(PoisonError::into_inner).forget(item);
+        drop(sources);
         self.proxies.write().unwrap_or_else(PoisonError::into_inner).remove(&item);
         self.offline.write().unwrap_or_else(PoisonError::into_inner).remove(&item);
     }
@@ -255,7 +361,14 @@ impl MediaPool {
 
     /// Forget every opened source (files are re-read on next use).
     pub fn clear(&self) {
-        self.sources.write().unwrap_or_else(PoisonError::into_inner).clear();
+        // as in `remove`: sources and their still accounting change together
+        let mut sources = self.sources.write().unwrap_or_else(PoisonError::into_inner);
+        sources.clear();
+        let mut stills = self.stills.lock().unwrap_or_else(PoisonError::into_inner);
+        let limit = stills.limit;
+        *stills = StillCache { limit, ..StillCache::default() };
+        drop(stills);
+        drop(sources);
         self.proxies.write().unwrap_or_else(PoisonError::into_inner).clear();
         self.offline.write().unwrap_or_else(PoisonError::into_inner).clear();
     }
@@ -382,7 +495,10 @@ impl MediaPool {
         let reopened_file = {
             let sources = self.sources.read().unwrap_or_else(PoisonError::into_inner);
             match sources.get(&item) {
-                Some(cached) if cached.key.is_empty() || cached.key == key => return Some(cached.source.clone()),
+                Some(cached) if cached.key.is_empty() || cached.key == key => {
+                    self.stills.lock().unwrap_or_else(PoisonError::into_inner).touch(item);
+                    return Some(cached.source.clone());
+                }
                 Some(cached)
                     if cached.reopened_for.is_some()
                         && cached.reopened_for == m.interpret.raw
@@ -706,6 +822,9 @@ impl MediaSource for UnsupportedAsSlate {
     fn with_raw_settings(&self, settings: &filmcraft_media::raw::RawSettings) -> Option<SharedSource> {
         let inner = self.inner.with_raw_settings(settings)?;
         Some(Arc::new(Self::new(inner, self.item, &self.path, self.offline.clone())))
+    }
+    fn held_bytes(&self) -> Option<u64> {
+        self.inner.held_bytes()
     }
 }
 

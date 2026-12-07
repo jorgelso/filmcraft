@@ -595,15 +595,18 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             Err(e) => Err(bad("mediaBrowser.import", format!("{e}; {}", folder_errors.join("; ")))),
         };
     }
-    let mut out = serde_json::Map::new();
-    merge_import(&mut out, json!({"items": [], "errors": folder_errors, "bins": []}));
-    if !files.is_empty() {
-        import_into(s, &files, bin, &mut out);
-    }
-    for f in &folders {
-        import_folder(s, f, bin, &mut out)?;
-    }
-    Ok(Value::Object(out))
+    // the bins and every file in them are one undo step
+    s.edit_group("Import Files", |s| {
+        let mut out = serde_json::Map::new();
+        merge_import(&mut out, json!({"items": [], "errors": folder_errors, "bins": []}));
+        if !files.is_empty() {
+            import_into(s, &files, bin, &mut out);
+        }
+        for f in &folders {
+            import_folder(s, f, bin, &mut out)?;
+        }
+        Ok(Value::Object(out))
+    })
 }
 
 /// The project item that already references a file. Items loaded from a project file carry stored
