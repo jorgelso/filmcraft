@@ -61,6 +61,7 @@ pub mod settings;
 pub mod shortcut_presets;
 pub mod shortcuts;
 pub mod slip;
+pub mod source_edit;
 pub mod source_monitor;
 pub mod still_migration;
 pub mod sync;
@@ -1078,6 +1079,7 @@ impl Session {
         let r = f(&mut p, &mut st)?;
         self.refuse_self_nesting(&p)?;
         self.drop_orphan_transitions(&mut p);
+        source_edit::sync_crops(&self.project, &mut p);
         beat_sync::relayout(&self.project, &mut p)?;
         let old = std::mem::replace(&mut self.project, Arc::new(p));
         self.history.undo.push((label.to_string(), old, self.command_origin.clone()));
@@ -1106,6 +1108,7 @@ impl Session {
         let r = f(&mut p, &mut st)?;
         self.refuse_self_nesting(&p)?;
         self.drop_orphan_transitions(&mut p);
+        source_edit::sync_crops(&self.project, &mut p);
         beat_sync::relayout(&self.project, &mut p)?;
         self.project = Arc::new(p);
         self.state = st;
@@ -1576,6 +1579,8 @@ mod settings_tests;
 mod shortcuts_tests;
 #[cfg(test)]
 mod slip_tests;
+#[cfg(test)]
+mod source_edit_tests;
 #[cfg(test)]
 mod split_edit_ripple_trim_tests;
 #[cfg(test)]

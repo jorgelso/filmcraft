@@ -448,6 +448,8 @@ pub struct UiState {
     #[serde(skip)]
     pub marker_properties: Option<crate::panels::marker_properties::Draft>,
     #[serde(skip)]
+    pub source_editor: Option<crate::panels::source_editor::Draft>,
+    #[serde(skip)]
     pub custom_label_color: Option<crate::panels::custom_colors::Draft>,
     #[serde(default)]
     pub language: crate::i18n::Language,
@@ -1027,6 +1029,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             marker_properties: None,
+            source_editor: None,
             markers_panel: Default::default(),
             palette_manager: None,
             custom_label_color: None,

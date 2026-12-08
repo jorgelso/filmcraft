@@ -214,6 +214,9 @@ pub fn invoke(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: Val
     if let Some(reply) = open_marker_at_playhead(app, id, &params) {
         return Ok(reply);
     }
+    if let Some(reply) = crate::panels::source_editor::open_from_command(app, id, &params) {
+        return reply;
+    }
     invoke_command(app, ctx, id, params)
 }
 

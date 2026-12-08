@@ -78,7 +78,7 @@ pub use sequence::{
     validate_frame_size,
 };
 pub use settings::{IngestAction, IngestSettings, ProjectSettings, ScratchDisks};
-pub use source::resolve_auto_points;
+pub use source::{SourceCrop, resolve_auto_points};
 pub use track::{
     AudioChannels, FieldOptions, FieldProcessing, Marker, MarkerKind, TimeInterpolation, Track, TrackItem, TrackKind, Transition, TransitionAlign,
 };
@@ -119,6 +119,10 @@ pub struct Project {
     /// project item. Schema v12.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_graphics: BTreeMap<ItemId, SourceGraphic>,
+    /// Source crops (Clip ▸ Edit Source Clip…): the crop every timeline clip of a media item
+    /// carries, by project item.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_crops: BTreeMap<ItemId, SourceCrop>,
     /// Narrations (Text to Speech): the script and voice settings each generated WAV item was
     /// made from, keyed by that item. Schema v14.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -171,6 +175,7 @@ impl Project {
             transcripts: BTreeMap::new(),
             search_bins: Vec::new(),
             source_graphics: BTreeMap::new(),
+            source_crops: BTreeMap::new(),
             narrations: BTreeMap::new(),
             notes: String::new(),
             saved_media_paths: BTreeMap::new(),
@@ -202,7 +207,7 @@ impl Project {
         }
         self.search_bins.iter().for_each(|b| see(b.id.0));
         // deleting an item leaves these entries behind: a new item taking that id would inherit them
-        self.transcripts.keys().chain(self.source_graphics.keys()).chain(self.narrations.keys()).for_each(|i| see(i.0));
+        self.transcripts.keys().chain(self.source_graphics.keys()).chain(self.source_crops.keys()).chain(self.narrations.keys()).for_each(|i| see(i.0));
         // `lut.import` names LUTs `lut<id>`
         self.luts.iter().filter_map(|l| l.id.strip_prefix("lut")?.parse().ok()).for_each(&mut see);
         fn mixer(m: &MixerStrip) -> impl Iterator<Item = u64> + '_ {

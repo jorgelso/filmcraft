@@ -348,6 +348,15 @@ fn item_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, id: ItemId, kind: &ItemK
             ui.close();
         }
     }
+    // Edit Source Clip…: trim and crop the item for every timeline clip of it
+    if matches!(kind, ItemKind::Media(_)) {
+        let b = ui.button(tl!("Edit Source Clip…"));
+        app.auto.add("project.itemMenu.editSource", b.rect, tl!("Edit Source Clip…"));
+        if b.clicked() {
+            actions.push(("sourceEdit.set".into(), json!({"item": id.0})));
+            ui.close();
+        }
+    }
     // subclips: Make Subclip (media), Edit Subclip and Convert to Master Clip (subclips)
     let subclip_items: Vec<(&str, &str, &str)> = match kind {
         ItemKind::Media(_) => vec![("makeSubclip", tl!("Make Subclip…"), "clip.makeSubclip")],
