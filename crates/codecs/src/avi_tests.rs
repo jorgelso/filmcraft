@@ -285,3 +285,27 @@ fn a_video_stream_with_pictures_comes_before_an_empty_one() {
         assert!(src.video_frame(at()).unwrap().to_rgba8() == good.video_frame(at()).unwrap().to_rgba8(), "frame {k}");
     }
 }
+
+/// A camera's Motion JPEG rewrapped as QuickTime keeps the AVI tag `dmb1` (a trim saved by a
+/// player): it opens and decodes like the same pictures under `jpeg`.
+#[test]
+fn quicktime_with_the_avi_motion_jpeg_tag_decodes() {
+    let video = ["-c:v", "mjpeg", "-q:v", "3", "-pix_fmt", "yuvj420p"];
+    let mut args: Vec<&str> = PIC.to_vec();
+    args.extend_from_slice(&video);
+    args.extend_from_slice(&["-tag:v", "dmb1"]);
+    let Some(path) = fixture_path("mov_mjpeg_dmb1.mov", &args) else { return };
+    let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+    let src = crate::open_bytes("mov_mjpeg_dmb1.mov", bytes).unwrap();
+    let info = src.info();
+    assert_eq!(info.video.as_ref().map(|v| (v.width, v.height, v.codec.as_str())), Some((160, 120, "Motion JPEG")));
+    let reference = reference_yuv(&path, "rgba").unwrap();
+    let frame = reference.len() / 50;
+    let rate = info.frame_rate();
+    for k in [0, 24, 49] {
+        let f = src.video_frame(FrameRequest::full(rate.tick_of(k as i64))).unwrap().to_rgba8();
+        let r = &reference[k * frame..(k + 1) * frame];
+        let mean = f.iter().zip(r).map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs()).sum::<u32>() as f64 / f.len() as f64;
+        assert!(f.len() == frame && mean < 6.0, "frame {k}: mean difference {mean}");
+    }
+}
