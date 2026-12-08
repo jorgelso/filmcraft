@@ -655,6 +655,34 @@ fn a_regular_trim_on_the_beat_sync_track_changes_the_clip_length() {
 }
 
 #[test]
+fn the_trim_drag_preview_lets_a_photo_grow_past_its_neighbour() {
+    let mut f = enabled(true);
+    f.s.execute("beatSync.populate", json!({"items": list(&f.photos)})).unwrap();
+    let c = ids(&f.s);
+    let want = f.s.sequence_rate().tick_of(20);
+    let shown = crate::commands::trim_delta_linked(&f.s, c[0], filmcraft_edit::Edge::Out, filmcraft_edit::TrimMode::Regular, want, true).unwrap();
+    assert_eq!(shown, want, "the drag shows the length the trim on release gives");
+}
+
+#[test]
+fn a_plain_move_on_the_beat_sync_track_rearranges_and_keeps_every_clip() {
+    let mut f = enabled(true);
+    f.s.execute("beatSync.populate", json!({"items": list(&[f.photos[0], f.photos[1], f.movie, f.photos[2]])})).unwrap();
+    let before = v1(&f.s);
+    let c = ids(&f.s);
+    // drop the last photo on the start of the second clip, without asking for an insert
+    step(&mut f.s, "timeline.move", json!({"moves": [{"clip": c[3].0, "track": "V1", "time": before[1].1.0}]}));
+    assert_eq!(ids(&f.s), vec![c[0], c[3], c[1], c[2]], "it goes between the clips; none is overwritten");
+    // and into the middle of the video: after no cut of it
+    let now = v1(&f.s);
+    let movie_len = now[3].2 - now[3].1;
+    step(&mut f.s, "timeline.move", json!({"moves": [{"clip": c[0].0, "track": "V1", "time": now[2].1.0}]}));
+    let after = ids(&f.s);
+    assert_eq!(after.len(), 4, "no clip is lost or cut: {after:?}");
+    assert_eq!(len_of(&f.s, c[2]), movie_len, "the video keeps its length");
+}
+
+#[test]
 fn without_beat_sync_a_regular_trim_is_blocked_by_the_next_clip() {
     let mut f = fixture(false);
     f.s.execute("timeline.place", json!({"items": list(&f.photos), "time": 0})).unwrap();

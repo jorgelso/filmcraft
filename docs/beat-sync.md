@@ -46,6 +46,8 @@ Turning Beat Sync off keeps the arrangement as it is.
   clip stay where they are: while Beat Sync is on only the Beat Sync track ripples, and edits that
   would cut or shift other tracks (Lift, Extract, Close Gap across all tracks, ripple edits off the
   Beat Sync track, Automate to Sequence) are refused with a message saying what to do instead.
+- Moving or dropping a clip onto the Beat Sync track puts it between the clips there; it never
+  overwrites one. Dragging a clip's edge changes its length and the clips after it follow.
 - An edit that would move a clip on a locked track is refused.
 
 ## Automation

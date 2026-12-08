@@ -621,7 +621,11 @@ fn move_clips(s: &mut Session, p: &Value) -> Result<Value> {
         let start = i64::try_from(start + late).ok().map(Tick).filter(|t| *t <= Tick::MAX).ok_or_else(|| bad(CMD, "`time` is out of range"))?;
         moves.push((clip, track, start, new_track));
     }
-    let ins = bool_p(p, "insert").unwrap_or(false);
+    // Beat Sync packs its track, so a move that lands on it is a rearrangement: it goes between
+    // the clips there (an insert) and never overwrites one, whichever kind of move was asked for
+    let onto_beat_track = !bool_p(p, "copy").unwrap_or(false)
+        && s.active_sequence().is_some_and(|q| q.beat_sync_track().is_some_and(|b| listed.iter().any(|m| m.1 == b && !m.3)));
+    let ins = bool_p(p, "insert").unwrap_or(false) || onto_beat_track;
     let copy = bool_p(p, "copy").unwrap_or(false);
     // every clip on the sequence now: id -> (track, start, end, project item)
     let spots = |s: &Session| -> Vec<(u64, TrackId, Tick, Tick, ItemId)> {
@@ -957,6 +961,8 @@ pub fn trim_delta_linked(s: &Session, clip: ClipId, edge: Edge, mode: TrimMode, 
     let mut next = s.project.next_id;
     let ctx = edit::EditCtx { next_id: &mut next, media_duration: &durations, media_start: &starts, min_duration: q.settings.frame_rate.frame_duration() };
     let clips = if linked { with_links(s, &[clip]) } else { vec![clip] };
+    // as `timeline.trim`: a regular trim on the Beat Sync track is a ripple trim
+    let mode = if clips.iter().any(|x| crate::beat_sync::on_beat_track(q, *x)) { TrimMode::Ripple } else { mode };
     clamp_trim_linked(q, &clips, edge, mode, delta, &ctx)
 }
 
