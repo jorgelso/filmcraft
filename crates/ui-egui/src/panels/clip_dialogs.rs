@@ -336,8 +336,8 @@ fn beat_sync_defaults(s: &filmcraft_engine::Session, id: &str) -> (Value, Value)
         "beatSync.setBpm" | "beatSync.editRegion" => (json!({"bpm": bpm.as_f64()}), Value::Null),
         "beatSync.addRegion" => {
             let span = q.and_then(|q| match (q.mark_in, q.mark_out) {
-                // the Out point is the last frame in
-                (Some(i), Some(o)) if o >= i => Some((i, o + rate.frame_duration())),
+                // the region ends where the Out mark is (its end is exclusive, as the work area's)
+                (Some(i), Some(o)) if o > i => Some((i, o)),
                 _ => q.work_area.map(|w| (w.start, w.end())),
             });
             let (a, b) = span.unwrap_or_else(|| {

@@ -8,15 +8,19 @@ undo step.
 ## Using it
 
 1. Put the song on an audio track.
-2. Turn on **Sequence ▸ Beat Sync** (or the Beat Sync chip in the Timeline header) and set the
-   tempo (the BPM chip, or `beatSync.setBpm`).
+2. Turn on **Sequence ▸ Beat Sync ▸ Beat Sync** (or the Beat Sync button at the end of the
+   Timeline's timecode row) and set the tempo (the BPM chip that appears under it, or
+   `beatSync.setBpm`).
 3. If the song does not start on a beat at 0, put the playhead on its first beat and choose
    **Set First Beat at Playhead** (`beatSync.setOffset`).
-4. Add photos and videos with `beatSync.populate {items}` (any number, one undo step), or edit
-   the track as usual.
+4. Select photos and videos in the Project panel and choose **Sequence ▸ Beat Sync ▸ Add Selected
+   Items to Beat Sync Track** (`beatSync.populate`; any number, one undo step), or edit the track
+   as usual.
 5. For faster or slower pacing in part of the song, right-click the tempo band above the ruler and
-   add a tempo region; drag its body or ends, double-click it to change its tempo, Delete removes
-   it.
+   add a tempo region (**Add Tempo Region from In to Out** uses the marked range); drag its body
+   or ends, double-click it to change its tempo, Delete removes it.
+6. To hold a photo longer or shorter, drag its edge or right-click it and choose **Photo Beat
+   Duration…**; a pin marks it. **Reset Beat Duration** returns it to the grid.
 
 Turning Beat Sync off keeps the arrangement as it is.
 

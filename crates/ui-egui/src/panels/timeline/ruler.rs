@@ -31,7 +31,8 @@ pub(super) fn draw_top(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, se
     p.rect_filled(Rect::from_min_max(rect.min, pos2(rect.max.x, ruler.max.y)), 0.0, t.panel_bg);
     // current timecode: Premiere's big blue timecode
     let tc = format_time(app.session.playhead(), rate, seq.settings.drop_frame, seq.settings.display, seq.settings.sample_rate as i64);
-    let tc_rect = Rect::from_min_size(pos2(rect.min.x + 14.0, rect.min.y + 4.0), vec2(hw - 20.0, 20.0));
+    // the timecode leaves the end of its row to the Beat Sync toggle
+    let tc_rect = Rect::from_min_size(pos2(rect.min.x + 14.0, rect.min.y + 4.0), vec2(hw - 20.0 - super::beat::TOGGLE_W, 20.0));
     let tc_id = egui::Id::unique(("timeline-tc", seq_id));
     match crate::widgets::timecode_field(
         ui,
@@ -97,7 +98,7 @@ pub(super) fn draw_top(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, se
         x += 30.0;
     }
     // the Beat Sync row under the toolbar, and the tempo band above the ruler
-    super::beat::toolbar(app, ui, rect.min.x + 12.0, rect.min.y + 57.0, seq, t);
+    super::beat::toolbar(app, ui, rect.min + vec2(hw, 0.0), rect.min + vec2(12.0, 57.0), seq, t);
     super::beat::tempo_band(app, ui, seq, layout, t);
     // ----- ruler: markers row · labels · ticks · 2 pt render bar
     let clip = p.with_clip_rect(ruler);

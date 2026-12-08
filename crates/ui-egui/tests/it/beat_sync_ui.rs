@@ -150,16 +150,10 @@ fn reset_beat_duration_in_the_clip_menu_gives_a_photo_back_to_the_grid() {
 
     d.ok("ui.click", json!({"id": format!("timeline.clip.{clip}"), "button": "right"}));
     d.frames(2);
-    // the clip menu is long: scroll it until the entry is on screen
-    let id = "timeline.clipMenu.beatSync.resetPhotoDuration";
-    for _ in 0..20 {
-        let r = d.expect_rect(id);
-        if r[1] + r[3] <= 960.0 {
-            break;
-        }
-        d.ok("ui.scroll", json!({"x": r[0] + r[2] / 2.0, "y": 900.0, "dy": -120.0}));
-        d.frames(2);
-    }
+    // near the top of the clip menu, on screen without scrolling it
+    let entry = d.expect_rect("timeline.clipMenu.beatSync.resetPhotoDuration");
+    let window = d.harness.ctx.content_rect();
+    assert!(entry[1] + entry[3] <= f64::from(window.max.y), "Reset Beat Duration is on screen: {entry:?}");
     d.click("timeline.clipMenu.beatSync.resetPhotoDuration");
     assert!(d.sync().unwrap().overrides.is_empty(), "the override is gone: {}", d.app().ui.status);
     let now = d.app().session.active_sequence().unwrap().find_item(ClipId(clip)).unwrap().1.duration;
@@ -197,4 +191,94 @@ fn shortcuts_work_after_dragging_a_tempo_region() {
     assert!(sync.region(filmcraft_project::TempoRegionId(a)).is_none(), "the selected region is gone");
     assert!(sync.region(filmcraft_project::TempoRegionId(b)).is_some(), "the other stays");
     assert_eq!(d.app().session.active_sequence().unwrap().video_tracks[0].items.len(), clips, "no clip was cleared");
+}
+
+/// Neither the Beat Sync toggle nor the tempo readout sits over a track header, and the top video
+/// track's header is inside the tracks area at the default scroll. Beat Sync off costs the tracks
+/// no space: they start where they do in a sequence that never had Beat Sync; only turning it on
+/// (the tempo band) moves them down.
+#[test]
+fn the_beat_sync_controls_leave_the_track_headers_clear() {
+    let mut d = Driver::demo();
+    d.exec("file.newSequence", json!({"name": "Beat", "fps": 30.0, "video": 2, "audio": 2}));
+    d.frames(3);
+    let never = crate::support::egui_rect(d.expect_rect("timeline.tracks")).min.y;
+    let mut tops = Vec::new();
+    for on in [true, false] {
+        d.exec("beatSync.enable", json!({"on": on}));
+        d.frames(3);
+        let tracks = crate::support::egui_rect(d.expect_rect("timeline.tracks"));
+        tops.push(tracks.min.y);
+        let mut controls = vec![crate::support::egui_rect(d.expect_rect("timeline.toggle.beatSync"))];
+        if on {
+            controls.push(crate::support::egui_rect(d.expect_rect("timeline.beatSync.bpm")));
+        }
+        for e in d.elements("timeline.track.") {
+            let r = crate::support::egui_rect(crate::support::rect_of(&e));
+            for c in &controls {
+                assert!(!c.intersects(r), "Beat Sync on={on}: {c:?} overlaps {}", e["id"]);
+            }
+        }
+        for c in &controls {
+            assert!(c.max.y <= tracks.min.y, "Beat Sync on={on}: {c:?} stays above the tracks {tracks:?}");
+        }
+        let header = crate::support::egui_rect(d.expect_rect("timeline.track.V2.color"));
+        let row = d.app().tl.layout.as_ref().unwrap().rows.iter().find(|r| r.kind == filmcraft_project::TrackKind::Video && r.index == 1).unwrap().rect;
+        assert!(row.min.y >= tracks.min.y - 0.5, "Beat Sync on={on}: the top video track starts inside the tracks area ({row:?} vs {tracks:?})");
+        assert!((header.height() - row.height()).abs() < 0.5, "Beat Sync on={on}: its whole header shows: {header:?} vs {row:?}");
+    }
+    assert!(tops[0] > never, "on, the tempo band takes room above the tracks");
+    assert!((tops[1] - never).abs() < 0.5, "off, the tracks start where they did without Beat Sync");
+}
+
+/// "Add Tempo Region from In to Out…" seeds the region from the In mark to the Out mark's time.
+#[test]
+fn a_region_from_in_to_out_ends_at_the_out_mark() {
+    let mut d = Driver::demo();
+    d.exec("beatSync.enable", json!({"on": true}));
+    d.exec("markers.markIn", json!({"frame": 30}));
+    d.exec("markers.markOut", json!({"frame": 90}));
+    d.frames(2);
+    let ruler = d.expect_rect("timeline.ruler");
+    d.ok("ui.click", json!({"x": ruler[0] + ruler[2] * 0.8, "y": ruler[1] + ruler[3] / 2.0, "button": "right"}));
+    d.frames(2);
+    d.click("timeline.rulerMenu.beatSync.fromInOut");
+    let p = d.app().ui.clip_dialog.as_ref().expect("the Add Tempo Region dialog").params.clone();
+    assert_eq!((p["startFrame"].as_i64(), p["endFrame"].as_i64()), (Some(30), Some(90)), "{p}");
+    d.click("addTempoRegion.ok");
+    let q = d.app().session.active_sequence().unwrap().clone();
+    let r = q.beat_sync.as_ref().unwrap().regions[0];
+    assert_eq!((Some(r.start), Some(r.end)), (q.mark_in, q.mark_out), "the region spans In to Out as the marks stand");
+}
+
+/// A photo too narrow for its name still shows the pin, and one too narrow for the pin still has
+/// its automation entry.
+#[test]
+fn a_short_photo_with_its_own_duration_keeps_its_pin() {
+    let mut d = Driver::demo();
+    d.exec("file.newSequence", json!({"name": "Beat", "fps": 30.0, "video": 2, "audio": 2}));
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<String> = ["a", "b"]
+        .iter()
+        .map(|n| {
+            let path = dir.path().join(format!("{n}.png"));
+            image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 200, 40, 255])).save(&path).unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let items: Vec<u64> = d.exec("file.import", json!({"paths": paths}))["items"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    d.exec("beatSync.enable", json!({"on": true}));
+    let clips = d.exec("beatSync.populate", json!({"items": items}))["clips"].clone();
+    let clip = clips[0].as_u64().unwrap();
+    d.exec("beatSync.setPhotoDuration", json!({"clips": [clip], "duration": {"frame": 6}}));
+    let pin = format!("timeline.clip.{clip}.beatOverride");
+    let body = format!("timeline.clip.{clip}");
+    for pps in [150.0, 80.0, 20.0] {
+        d.ok("ui.set", json!({"timeline": {"pps": pps, "scroll": 0.0}}));
+        d.frames(30);
+        let b = d.expect_rect(&body);
+        let p = d.element_rect(&pin).unwrap_or_else(|| panic!("no pin entry for a {}-point-wide photo", b[2]));
+        let (b, p) = (crate::support::egui_rect(b), crate::support::egui_rect(p));
+        assert!(b.expand(0.5).contains_rect(p), "the pin is on its clip: {p:?} in {b:?}");
+    }
 }

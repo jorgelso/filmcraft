@@ -63,8 +63,9 @@ pub(crate) use waveforms::request_peaks;
 #[cfg(test)]
 use waveforms::{source_peaks, waveform_display_gain, waveform_zone_height};
 
-/// Timecode, toolbar and the Beat Sync row (left) / the tempo band above the ruler (right).
-const TOP_H: f32 = 58.0 + beat::TEMPO_H;
+/// Timecode and toolbar (left) / ruler (right). Beat Sync on adds [`beat::TEMPO_H`]: the tempo
+/// band above the ruler and the tempo readout under the toolbar (see [`top_h`]).
+const TOP_H: f32 = 58.0;
 const RULER_H: f32 = 44.0;
 const SCROLLBAR_H: f32 = 17.0;
 const DIVIDER_H: f32 = 5.0;
@@ -324,8 +325,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     };
     let rate = seq.settings.frame_rate;
     let header_w = app.ui.timeline.header_w;
-    let content = Rect::from_min_max(pos2(rect.min.x + header_w, rect.min.y + TOP_H), pos2(rect.max.x - SCROLLBAR_H, rect.max.y - SCROLLBAR_H));
-    let ruler = Rect::from_min_max(pos2(content.min.x, rect.min.y + TOP_H - RULER_H), pos2(content.max.x, rect.min.y + TOP_H));
+    let top_h = top_h(seq);
+    let content = Rect::from_min_max(pos2(rect.min.x + header_w, rect.min.y + top_h), pos2(rect.max.x - SCROLLBAR_H, rect.max.y - SCROLLBAR_H));
+    let ruler = Rect::from_min_max(pos2(content.min.x, rect.min.y + top_h - RULER_H), pos2(content.max.x, rect.min.y + top_h));
     app.last_timeline_width = content.width();
     let painter = ui.painter().clone();
     painter.rect_filled(rect, 0.0, t.panel_bg);
@@ -507,6 +509,12 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         super::timeline_captions::interact(app, ui, seq, caption_area, &layout);
     }
     let _ = TICKS_PER_SECOND;
+}
+
+/// Height of the Timeline's top block: [`TOP_H`], plus the tempo band's row while Beat Sync is on,
+/// so a sequence without it keeps all of its track space.
+fn top_h(seq: &Sequence) -> f32 {
+    if beat::active(seq).is_some() { TOP_H + beat::TEMPO_H } else { TOP_H }
 }
 
 /// The timeline view's animated state: eases zoom and scroll toward their targets (or jumps

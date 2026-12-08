@@ -1432,7 +1432,12 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
             let all_enabled = !picked.is_empty() && picked.iter().all(|it| it.enabled);
             let linked = filmcraft_engine::commands::link_unlinks(&app.session, &sel);
             let mut first = true;
-            for group in CLIP_MENU {
+            for (gi, group) in CLIP_MENU.iter().enumerate() {
+                // Beat Sync's photo entries (when they apply) come right after the first group, where
+                // the menu is on screen
+                if gi == 1 {
+                    super::beat::clip_menu(app, ui, seq);
+                }
                 if !std::mem::take(&mut first) {
                     ui.separator();
                 }
@@ -1489,7 +1494,6 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
                     }
                 }
             }
-            super::beat::clip_menu(app, ui, seq);
         });
     });
 

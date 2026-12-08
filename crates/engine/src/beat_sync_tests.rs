@@ -452,7 +452,7 @@ fn range_cuts_and_automate_are_refused() {
         assert_eq!(snapshot(&f.s), before, "{cmd} leaves the music and the photos alone");
     }
     let err = f.s.execute("clip.automateToSequence", json!({"items": list(&f.photos[1..]), "ordering": "selection"})).unwrap_err().to_string();
-    assert!(err.contains("beatSync.populate"), "{err}");
+    assert!(err.contains("Sequence ▸ Beat Sync ▸ Add Selected Items to Beat Sync Track"), "{err}");
     assert_eq!(snapshot(&f.s), before);
 }
 
@@ -624,4 +624,59 @@ fn ripple_deleting_captions_is_refused() {
     let err = f.s.execute("captions.delete", json!({"captions": [first], "ripple": true})).unwrap_err().to_string();
     assert!(err.contains("only the Beat Sync track ripples"), "{err}");
     assert_eq!(snapshot(&f.s), before);
+}
+
+fn len_of(s: &Session, c: ClipId) -> Tick {
+    v1(s).iter().find(|x| x.0 == c).map(|x| x.2 - x.1).unwrap()
+}
+
+#[test]
+fn a_regular_trim_on_the_beat_sync_track_changes_the_clip_length() {
+    let mut f = enabled(true);
+    f.s.execute("beatSync.populate", json!({"items": list(&[f.photos[0], f.photos[1], f.movie, f.photos[2]])})).unwrap();
+    let rate = f.s.sequence_rate();
+    let c = ids(&f.s);
+    for (edge, frames) in [("out", 20), ("out", -5), ("in", -10), ("in", 4)] {
+        let before = len_of(&f.s, c[0]);
+        step(&mut f.s, "timeline.trim", json!({"clip": c[0].0, "edge": edge, "mode": "regular", "deltaFrames": frames}));
+        assert_eq!(
+            len_of(&f.s, c[0]),
+            before - rate.tick_of(if edge == "in" { frames } else { -frames }),
+            "{edge} {frames}: the photo gets the length it was dragged to"
+        );
+        assert!(overrides(&f.s).contains(&c[0]));
+    }
+    // a video: shortened, then lengthened back up to its media
+    let full = len_of(&f.s, c[2]);
+    step(&mut f.s, "timeline.trim", json!({"clip": c[2].0, "edge": "out", "mode": "regular", "deltaFrames": -30}));
+    assert_eq!(len_of(&f.s, c[2]), full - rate.tick_of(30));
+    step(&mut f.s, "timeline.trim", json!({"clip": c[2].0, "edge": "out", "mode": "regular", "deltaFrames": 60}));
+    assert_eq!(len_of(&f.s, c[2]), full, "lengthened as far as its media goes");
+}
+
+#[test]
+fn without_beat_sync_a_regular_trim_is_blocked_by_the_next_clip() {
+    let mut f = fixture(false);
+    f.s.execute("timeline.place", json!({"items": list(&f.photos), "time": 0})).unwrap();
+    let c = ids(&f.s);
+    let before = v1(&f.s);
+    f.s.execute("timeline.trim", json!({"clip": c[0].0, "edge": "out", "mode": "regular", "deltaFrames": 20})).unwrap();
+    assert_eq!(v1(&f.s), before, "the next clip is in the way");
+}
+
+#[test]
+fn populate_adds_the_project_selection() {
+    let mut f = fixture(false);
+    let spec = crate::commands::find("beatSync.populate").unwrap();
+    assert_eq!(spec.menu, ["Sequence", "Beat Sync"]);
+    assert_eq!(spec.label, "Add Selected Items to Beat Sync Track");
+    f.s.state.project_selection = vec![f.photos[2], f.photos[0]];
+    assert!(!f.s.is_enabled("beatSync.populate"), "Beat Sync is off");
+    f.s.execute("beatSync.enable", json!({"on": true})).unwrap();
+    assert!(f.s.is_enabled("beatSync.populate"));
+    step(&mut f.s, "beatSync.populate", json!({}));
+    let items: Vec<ItemId> = f.s.active_sequence().unwrap().video_tracks[0].items.iter().map(|i| i.item).collect();
+    assert_eq!(items, vec![f.photos[2], f.photos[0]], "in selection order");
+    f.s.state.project_selection.clear();
+    assert!(!f.s.is_enabled("beatSync.populate"), "nothing selected");
 }

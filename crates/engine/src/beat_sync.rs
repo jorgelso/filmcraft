@@ -6,7 +6,7 @@
 //! | `beatSync.setBpm` | Sequence ▸ Beat Sync ▸ Tempo… | the default tempo |
 //! | `beatSync.setOffset` | Sequence ▸ Beat Sync ▸ Set First Beat at Playhead | where the laid-out clips start |
 //! | `beatSync.setTrack` | | which video track is laid out |
-//! | `beatSync.populate` | | project items onto the Beat Sync track, one undo step |
+//! | `beatSync.populate` | Sequence ▸ Beat Sync ▸ Add Selected Items to Beat Sync Track | project items (or the Project panel selection) onto the Beat Sync track, one undo step |
 //! | `beatSync.addRegion` / `editRegion` / `deleteRegion` | Sequence ▸ Beat Sync ▸ Add Tempo Region… | stretches with their own tempo |
 //! | `beatSync.setPhotoDuration` / `resetPhotoDuration` | Sequence ▸ Beat Sync | a photo's own duration, kept through relayouts |
 //! | `beatSync.inspect` | | settings, regions, overrides and beat boundaries |
@@ -58,10 +58,10 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
         spec("beatSync.setTrack", "Beat Sync Track", &[], r#"{"track":n (0-based video track index)}"#, has_seq, set_track),
         spec(
             "beatSync.populate",
-            "Add Items to Beat Sync Track",
-            &[],
-            r#"{"items":[itemId],"at":n? (clip index; default: the end),"audio":bool=true}"#,
-            has_seq,
+            "Add Selected Items to Beat Sync Track",
+            MENU,
+            r#"{"items":[id]? (default: the Project panel selection, in selection order),"at":n? (clip index; default: the end),"audio":bool=true}"#,
+            can_populate,
             populate,
         ),
         spec(
@@ -95,6 +95,27 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             named: crate::commands::NamedKeys::NONE,
         },
     ]
+}
+
+/// Project items with a picture, which `populate` can put on the Beat Sync track.
+fn has_picture(s: &Session, id: ItemId) -> bool {
+    s.project.item(id).is_some_and(|it| it.has_video() && !matches!(it.kind, ItemKind::Script(_)))
+}
+
+fn can_populate(s: &Session) -> std::result::Result<(), String> {
+    has_seq(s)?;
+    if !settings(s).is_some_and(|b| b.enabled) {
+        return Err("Beat Sync is off in this sequence".into());
+    }
+    if !s.state.project_selection.iter().any(|i| has_picture(s, *i)) {
+        return Err("select photos or videos in the Project panel".into());
+    }
+    Ok(())
+}
+
+/// The clip `c` is on the Beat Sync track of `q`, and Beat Sync is on.
+pub(crate) fn on_beat_track(q: &Sequence, c: ClipId) -> bool {
+    q.beat_sync_track().and_then(|b| q.track(b)).is_some_and(|t| t.item(c).is_some())
 }
 
 fn has_targets(s: &Session) -> std::result::Result<(), String> {
@@ -606,12 +627,25 @@ struct NewClips {
 fn populate(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "beatSync.populate";
     require_on(s, CMD)?;
-    let list = p.get("items").and_then(Value::as_array).ok_or_else(|| bad(CMD, "`items` must be a list of project item ids"))?;
-    if list.is_empty() || list.len() > MAX_POPULATE {
+    // the Project panel selection, without what has no picture (bins, sounds, scripts)
+    let (ids, skipped) = match p.get("items") {
+        None | Some(Value::Null) => {
+            let (ids, rest): (Vec<ItemId>, Vec<ItemId>) = s.state.project_selection.iter().partition(|i| has_picture(s, **i));
+            if ids.is_empty() {
+                return Err(bad(CMD, "select photos or videos in the Project panel (or name them with `items`)"));
+            }
+            (ids, rest.len())
+        }
+        Some(v) => {
+            let list = v.as_array().ok_or_else(|| bad(CMD, "`items` must be a list of project item ids"))?;
+            let ids: Vec<ItemId> =
+                list.iter().map(|v| v.as_u64().map(ItemId).ok_or_else(|| bad(CMD, "`items` must be a list of project item ids"))).collect::<Result<_>>()?;
+            (ids, 0)
+        }
+    };
+    if ids.is_empty() || ids.len() > MAX_POPULATE {
         return Err(bad(CMD, format!("`items` needs 1 to {MAX_POPULATE} item ids")));
     }
-    let ids: Vec<ItemId> =
-        list.iter().map(|v| v.as_u64().map(ItemId).ok_or_else(|| bad(CMD, "`items` must be a list of project item ids"))).collect::<Result<_>>()?;
     let with_audio = match p.get("audio") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(b)) => *b,
@@ -690,7 +724,7 @@ fn populate(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(clips)
     });
     let added = added?;
-    Ok(json!({"clips": added.iter().map(|c| c.0).collect::<Vec<_>>()}))
+    Ok(json!({"clips": added.iter().map(|c| c.0).collect::<Vec<_>>(), "skipped": skipped}))
 }
 
 struct NewTargets<'a> {

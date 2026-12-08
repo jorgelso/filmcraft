@@ -3477,7 +3477,7 @@ fn build() -> Vec<CommandSpec> {
             |s, p| {
                 let c = clip_p(p, "clip").ok_or_else(|| bad("timeline.trim", "need `clip`"))?;
                 let edge = if str_p(p, "edge") == Some("in") { Edge::In } else { Edge::Out };
-                let mode = if str_p(p, "mode") == Some("ripple") { TrimMode::Ripple } else { TrimMode::Regular };
+                let asked = if str_p(p, "mode") == Some("ripple") { TrimMode::Ripple } else { TrimMode::Regular };
                 let d = p
                     .get("delta")
                     .and_then(Value::as_i64)
@@ -3485,12 +3485,16 @@ fn build() -> Vec<CommandSpec> {
                     .or_else(|| p.get("deltaFrames").and_then(Value::as_i64).map(|f| s.sequence_rate().tick_of(f)))
                     .unwrap_or_default();
                 let clips = with_links_p(s, p, c);
+                // Beat Sync packs its track, so a regular trim of its clips there is a ripple trim
+                // (limited only by media), as the layout would close or open the room anyway
+                let mode =
+                    if s.active_sequence().is_some_and(|q| clips.iter().any(|x| crate::beat_sync::on_beat_track(q, *x))) { TrimMode::Ripple } else { asked };
                 // a ripple trim's step records the ripple id, whichever command runs it
                 let outer = s.command_origin.clone();
-                if mode == TrimMode::Ripple {
+                if asked == TrimMode::Ripple {
                     s.command_origin = Some(crate::trim::RIPPLE_TRIM_ORIGIN.to_string());
                 }
-                let applied = s.edit_sequence(if mode == TrimMode::Ripple { "Ripple Trim" } else { "Trim" }, |q, ctx, st| {
+                let applied = s.edit_sequence(if asked == TrimMode::Ripple { "Ripple Trim" } else { "Trim" }, |q, ctx, st| {
                     if q.find_item(c).is_some_and(|(t, _)| q.track(t).is_some_and(|tr| tr.locked)) {
                         return Err(edit::EditError::Locked.into());
                     }
@@ -3507,6 +3511,7 @@ fn build() -> Vec<CommandSpec> {
                         }
                         dd = edit::ripple_trim_group(q, &group, edge, dd, ctx)?;
                         if st.ripple_sequence_markers
+                            && asked == TrimMode::Ripple
                             && let Some(r) = before
                         {
                             let (from, shift) = match edge {

@@ -1265,7 +1265,9 @@ fn automate_to_sequence(s: &mut Session, p: &Value) -> Result<Value> {
     // it opens room and then places into it as separate edits, and Beat Sync closes the room in
     // between: refused rather than half done
     if q.beat_sync_track().is_some() {
-        return Err(EngineError::Other("Automate to Sequence is not available while Beat Sync is on: add the items with beatSync.populate instead".into()));
+        return Err(EngineError::Other(
+            "Automate to Sequence is not available while Beat Sync is on: use Sequence ▸ Beat Sync ▸ Add Selected Items to Beat Sync Track instead".into(),
+        ));
     }
     let rate = q.settings.frame_rate;
     let fd = rate.frame_duration();

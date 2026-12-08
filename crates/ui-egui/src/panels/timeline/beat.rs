@@ -24,8 +24,10 @@ use super::{
     vec2,
 };
 
-/// Height of the tempo band above the ruler, and of the Beat Sync row under the toolbar.
+/// Height of the tempo band above the ruler, and of the tempo readout's row under the toolbar.
 pub(super) const TEMPO_H: f32 = 16.0;
+/// Width the Beat Sync toggle takes at the end of the timecode row.
+pub(super) const TOGGLE_W: f32 = 26.0;
 /// Beat lines closer together than this (points) are thinned: the next one drawn is the first at
 /// least this far from the last.
 const MIN_BEAT_PX: f32 = 5.0;
@@ -115,40 +117,40 @@ pub(super) fn snap_targets(seq: &Sequence, layout: &Layout, t: Tick) -> Vec<Tick
 
 // ---------- toolbar ----------
 
-/// A compact toolbar chip: its rect at `x`, sized to `label` (and an `extra` lead-in), drawn with a
-/// border so it reads as a control.
+/// A compact chip: its rect at `x`, sized to `label` (and an `extra` lead-in), drawn with a border
+/// so it reads as a control.
 fn chip(ui: &egui::Ui, x: f32, y: f32, label: &str, extra: f32, t: &Tokens) -> (Rect, std::sync::Arc<egui::Galley>) {
     let galley = ui.painter().layout_no_wrap(label.to_string(), Tokens::ui(11.0), t.text);
     let r = Rect::from_min_size(pos2(x, y), vec2(extra + galley.size().x + 8.0, TEMPO_H));
     (r, galley)
 }
 
-/// The Beat Sync row under the timeline toolbar: the Beat Sync toggle (a filled square when on, an
-/// empty one when off) and, while on, the tempo, which opens the tempo dialog.
-pub(super) fn toolbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, x: f32, y: f32, seq: &Sequence, t: &Tokens) {
+/// The Beat Sync toggle at the end of the timecode row (`top_right`: the top right corner of the
+/// header column), always there, and, while Beat Sync is on, the tempo readout in the row under the
+/// toolbar (at `row`), which opens the tempo dialog. The toggle shows its state as a fill and as a
+/// bar under its icon.
+pub(super) fn toolbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, top_right: egui::Pos2, row: egui::Pos2, seq: &Sequence, t: &Tokens) {
     let p = ui.painter().clone();
     let on = active(seq).is_some();
     let label = tl!("Beat Sync");
-    let (r, galley) = chip(ui, x, y, label, 30.0, t);
+    let r = Rect::from_min_size(pos2(top_right.x - 6.0 - (TOGGLE_W - 2.0), top_right.y + 3.0), vec2(TOGGLE_W - 2.0, 22.0));
     let resp = ui
         .interact(r, Id::unique("tl-toggle-beatSync"), Sense::click())
         .on_hover_text(tl!("Beat Sync: lay the photos of the Beat Sync track out on the beat grid"));
     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, label));
     if on {
-        p.rect_filled(r, 3.0, t.pressed);
+        p.rect_filled(r, 4.0, t.pressed);
     } else if resp.hovered() {
-        p.rect_filled(r, 3.0, t.hover);
+        p.rect_filled(r, 4.0, t.hover);
     }
-    p.rect_stroke(r, 3.0, Stroke::new(1.0, if resp.has_focus() { t.focus } else { t.text_dim }), egui::StrokeKind::Inside);
-    // the state as a shape as well as a fill: a filled square when on, an outline when off
-    let led = Rect::from_center_size(pos2(r.min.x + 8.0, r.center().y), vec2(7.0, 7.0));
+    if resp.has_focus() {
+        p.rect_stroke(r, 4.0, Stroke::new(1.0, t.focus), egui::StrokeKind::Inside);
+    }
+    icons::paint(&p, Rect::from_center_size(r.center() - vec2(0.0, 1.5), vec2(14.0, 14.0)), Icon::BeatSync, if on { t.text } else { t.text_dim });
+    // on: a bar under the icon, so the state does not rest on the fill alone
     if on {
-        p.rect_filled(led, 1.0, t.text);
-    } else {
-        p.rect_stroke(led, 1.0, Stroke::new(1.0, t.text_dim), egui::StrokeKind::Inside);
+        p.rect_filled(Rect::from_center_size(pos2(r.center().x, r.max.y - 2.5), vec2(12.0, 2.0)), 1.0, t.text);
     }
-    icons::paint(&p, Rect::from_center_size(pos2(r.min.x + 21.0, r.center().y), vec2(12.0, 12.0)), Icon::BeatSync, if on { t.text } else { t.text_dim });
-    p.galley(pos2(r.min.x + 30.0, r.center().y - galley.size().y / 2.0), galley, t.text);
     app.auto.add_response("timeline.toggle.beatSync", &resp, label);
     if resp.clicked() {
         match app.session.execute("beatSync.enable", json!({})) {
@@ -166,7 +168,7 @@ pub(super) fn toolbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, x: f32, y: f32,
     }
     let Some(sync) = active(seq) else { return };
     let text = bpm_text(sync.bpm);
-    let (r, galley) = chip(ui, r.max.x + 6.0, y, &text, 0.0, t);
+    let (r, galley) = chip(ui, row.x, row.y, &text, 0.0, t);
     let resp = ui.interact(r, Id::unique("tl-beatSync-bpm"), Sense::click()).on_hover_text(tl!("Beat Sync tempo: click to change it"));
     let name = tlf!("{text}, Beat Sync tempo", text = text.clone());
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &name));
@@ -624,15 +626,25 @@ pub(super) fn clip_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequenc
 /// The pin on a photo with its own Beat Sync duration, in the clip's name strip (left of its fx
 /// badge): a shape, not a colour, so it reads in every label colour.
 pub(super) fn paint_override_pin(app: &mut FilmcraftApp, p: &egui::Painter, body: Rect, it: &TrackItem, t: &Tokens) {
-    if body.width() < 30.0 {
+    const GLYPH: f32 = 13.0;
+    let key = format!("timeline.clip.{}.beatOverride", it.id.0);
+    let label = tl!("manual beat duration");
+    // room for the glyph and a little padding, whatever the name shows
+    if body.width() < GLYPH + 4.0 {
+        // too narrow to draw: the entry is still there, over the clip
+        app.auto.add(&key, body.intersect(p.clip_rect()), label);
         return;
     }
     let fx = (it.has_standard_effects() || it.has_modified_intrinsics()) && body.width() > 40.0;
-    let right = body.max.x - 3.0 - if fx { 18.0 } else { 0.0 };
-    let chip = Rect::from_min_size(pos2(right - 13.0, body.min.y + 2.0), vec2(13.0, 13.0));
+    // left of the fx badge when both fit, else at the clip's right end
+    let mut right = body.max.x - 2.0 - if fx { 18.0 } else { 0.0 };
+    if right - GLYPH < body.min.x + 2.0 {
+        right = body.max.x - 2.0;
+    }
+    let chip = Rect::from_min_size(pos2(right - GLYPH, body.min.y + 2.0), vec2(GLYPH, GLYPH));
     p.rect_filled(chip, 2.0, t.beat_pin_bg);
     icons::paint(p, chip.shrink(1.5), Icon::Pin, t.beat_pin);
-    app.auto.add(&format!("timeline.clip.{}.beatOverride", it.id.0), chip.intersect(p.clip_rect()), tl!("manual beat duration"));
+    app.auto.add(&key, chip.intersect(p.clip_rect()), label);
 }
 
 #[cfg(test)]
