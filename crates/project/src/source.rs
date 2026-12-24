@@ -1,6 +1,59 @@
 use super::item::{ItemKind, MediaClip, ProjectItem};
 use super::sequence::{conformed_size, sane_par};
-use super::{BTreeMap, ClipId, EffectInstance, ItemId, ParamValue, Project, TimeRange, Vec2, effect};
+use super::{BTreeMap, ClipId, Deserialize, EffectInstance, ItemId, ParamValue, Project, Serialize, TimeRange, Vec2, effect};
+
+/// A media item's crop (Clip ▸ Edit Source Clip…): how much of the picture is cut away from each
+/// side, in percent of its width or height. Every timeline clip of the item carries it as its
+/// Crop effect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceCrop {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    /// Enlarge what is left to fill the picture's frame.
+    pub zoom: bool,
+}
+
+impl SourceCrop {
+    /// The most two opposite sides may cut away together, so some picture is always left.
+    pub const MAX_PAIR: f64 = 99.0;
+
+    /// Nothing is cut away.
+    pub fn is_none(&self) -> bool {
+        self.left == 0.0 && self.top == 0.0 && self.right == 0.0 && self.bottom == 0.0
+    }
+    /// Every side finite and from 0 to 100, with some picture left in both directions.
+    pub fn is_valid(&self) -> bool {
+        let side = |v: f64| v.is_finite() && (0.0..=100.0).contains(&v);
+        side(self.left)
+            && side(self.top)
+            && side(self.right)
+            && side(self.bottom)
+            && self.left + self.right <= Self::MAX_PAIR
+            && self.top + self.bottom <= Self::MAX_PAIR
+    }
+    /// Whether the Crop effect `e` shows exactly this crop.
+    pub fn shown_by(&self, e: &EffectInstance) -> bool {
+        let side = |k: &str, v: f64| e.param(k).is_some_and(|p| p.keyframes.is_empty() && p.value == ParamValue::Float(v));
+        e.effect == "crop"
+            && e.enabled
+            && side("left", self.left)
+            && side("top", self.top)
+            && side("right", self.right)
+            && side("bottom", self.bottom)
+            && e.param("zoom").is_some_and(|p| p.value == ParamValue::Bool(self.zoom))
+    }
+    /// Make the Crop effect `e` show this crop.
+    pub fn apply_to(&self, e: &mut EffectInstance) {
+        e.enabled = true;
+        for (k, v) in [("left", self.left), ("top", self.top), ("right", self.right), ("bottom", self.bottom)] {
+            e.params.insert(k.to_string(), super::Param::new(ParamValue::Float(v)));
+        }
+        e.params.insert("zoom".to_string(), super::Param::new(ParamValue::Bool(self.zoom)));
+    }
+}
 
 /// Resolve NaN "auto" point defaults (frame centre / source centre) in an effect instance.
 pub fn resolve_auto_points(e: &mut EffectInstance, frame: (u32, u32), source: (u32, u32)) {

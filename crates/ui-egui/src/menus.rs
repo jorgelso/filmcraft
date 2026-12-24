@@ -214,6 +214,9 @@ pub fn invoke(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: Val
     if let Some(reply) = open_marker_at_playhead(app, id, &params) {
         return Ok(reply);
     }
+    if let Some(reply) = crate::panels::source_editor::open_from_command(app, id, &params) {
+        return reply;
+    }
     invoke_command(app, ctx, id, params)
 }
 
@@ -1233,6 +1236,7 @@ fn engine_toggle(session: &filmcraft_engine::Session, id: &str) -> Option<bool> 
         "sequence.showThroughEdits" => st.show_through_edits,
         "markers.rippleSequenceMarkers" => st.ripple_sequence_markers,
         "markers.copyPasteIncludesSequenceMarkers" => st.copy_paste_sequence_markers,
+        "beatSync.enable" => session.active_sequence().and_then(|q| q.beat_sync.as_ref()).is_some_and(|b| b.enabled),
         _ => return None,
     })
 }

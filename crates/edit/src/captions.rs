@@ -286,6 +286,9 @@ pub fn delete_captions(seq: &mut Sequence, ids: &[ClipId], ripple: bool) -> Resu
             return Err(EditError::Locked);
         }
     }
+    if ripple {
+        crate::beat_ripple_allowed(&seq.ripple_rule(), false)?;
+    }
     for tr in seq.caption_tracks.iter_mut().filter(|t| !t.locked) {
         let mut removed: Vec<TimeRange> = tr.captions.iter().filter(|c| ids.contains(&c.id)).map(Caption::range).collect();
         if removed.is_empty() {

@@ -443,6 +443,7 @@ fn extract_or_lift(s: &mut Session, p: &Value, extract: bool) -> Result<Value> {
     let r = range_p(s, p, cmd)?;
     let tg = s.targeting().targeted;
     s.edit_sequence(if extract { "Extract Text" } else { "Lift Text" }, |q, ctx, _| {
+        crate::beat_sync::refuse_range_cut(q, if extract { "Extract Text" } else { "Lift Text" })?;
         if extract {
             edit::extract(q, &tg, r, ctx);
         } else {

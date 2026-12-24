@@ -228,8 +228,14 @@ impl VideoDecoder for MjpegDecoder {
     }
 }
 
+/// `dmb1`: Motion JPEG as OpenDML AVI cameras write it, kept under that tag when the clip is
+/// rewrapped as QuickTime (a trim saved by a player). The parser leaves the entry `Unknown`.
+pub(crate) fn is_dmb1(fourcc: [u8; 4]) -> bool {
+    fourcc.eq_ignore_ascii_case(b"dmb1")
+}
+
 pub fn mjpeg_factory(e: &SampleEntry) -> Option<Result<Box<dyn VideoDecoder>>> {
-    matches!(e.codec, CodecConfig::Jpeg { .. }).then(|| Ok(Box::new(MjpegDecoder) as Box<dyn VideoDecoder>))
+    (matches!(e.codec, CodecConfig::Jpeg { .. }) || is_dmb1(e.format.0)).then(|| Ok(Box::new(MjpegDecoder) as Box<dyn VideoDecoder>))
 }
 
 /// Our pure-Rust H.264 decoder (frame-threaded).

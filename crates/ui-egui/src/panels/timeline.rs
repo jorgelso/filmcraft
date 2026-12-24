@@ -28,6 +28,7 @@ use super::timeline_hit::{
 };
 pub use super::timeline_hit::{Hit, ROLL_PX, hit, selection_trim_kind};
 
+mod beat;
 mod clips;
 mod headers;
 mod interact;
@@ -38,6 +39,7 @@ mod scrollbars;
 mod snap;
 mod waveforms;
 
+pub(crate) use beat::delete_selected_region;
 #[cfg(test)]
 use clips::MAX_THUMBNAIL_TILES;
 use clips::{DuplicateMarkers, DuplicatesKey, draw_clip, draw_transition, duplicate_markers, paint_duplicate_stripes, paint_hatch, paint_through_edit};
@@ -61,7 +63,9 @@ pub(crate) use waveforms::request_peaks;
 #[cfg(test)]
 use waveforms::{source_peaks, waveform_display_gain, waveform_zone_height};
 
-const TOP_H: f32 = 58.0; // timecode + toolbar (left) / ruler (right)
+/// Timecode and toolbar (left) / ruler (right). Beat Sync on adds [`beat::TEMPO_H`]: the tempo
+/// band above the ruler and the tempo readout under the toolbar (see [`top_h`]).
+const TOP_H: f32 = 58.0;
 const RULER_H: f32 = 44.0;
 const SCROLLBAR_H: f32 = 17.0;
 const DIVIDER_H: f32 = 5.0;
@@ -118,6 +122,12 @@ pub struct TlState {
     /// The markers being worked out on a background thread, and where the thread leaves them.
     duplicates_pending: Option<DuplicatesKey>,
     duplicates_done: Arc<Mutex<Option<(DuplicatesKey, DuplicateMarkers)>>>,
+    /// The x of each Beat Sync beat line drawn this frame (visible range only, thinned), for the
+    /// ticks in the tempo band.
+    beat_xs: Vec<f32>,
+    /// The tempo region last pressed in the tempo band: Clear (Delete) removes it. A press elsewhere
+    /// in the Timeline deselects it.
+    pub tempo_selected: Option<filmcraft_project::TempoRegionId>,
 }
 
 impl TlState {
@@ -249,6 +259,16 @@ pub enum Drag {
         start: Tick,
         end: Tick,
     },
+    /// A Beat Sync tempo region dragged by an end (`edge`) or its middle, as the work area bar;
+    /// `start` / `end` are where it is shown now, committed as one `beatSync.editRegion` on release.
+    TempoRegion {
+        id: filmcraft_project::TempoRegionId,
+        edge: Option<filmcraft_edit::Edge>,
+        /// As in [`Drag::Trim`].
+        from: Tick,
+        start: Tick,
+        end: Tick,
+    },
     /// The Timeline dragged by the middle button or the Hand tool: sideways in time, and up and down
     /// the half it began in (`audio`: the audio tracks below the divider, else the video tracks).
     Pan {
@@ -305,8 +325,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     };
     let rate = seq.settings.frame_rate;
     let header_w = app.ui.timeline.header_w;
-    let content = Rect::from_min_max(pos2(rect.min.x + header_w, rect.min.y + TOP_H), pos2(rect.max.x - SCROLLBAR_H, rect.max.y - SCROLLBAR_H));
-    let ruler = Rect::from_min_max(pos2(content.min.x, rect.min.y + TOP_H - RULER_H), pos2(content.max.x, rect.min.y + TOP_H));
+    let top_h = top_h(seq);
+    let content = Rect::from_min_max(pos2(rect.min.x + header_w, rect.min.y + top_h), pos2(rect.max.x - SCROLLBAR_H, rect.max.y - SCROLLBAR_H));
+    let ruler = Rect::from_min_max(pos2(content.min.x, rect.min.y + top_h - RULER_H), pos2(content.max.x, rect.min.y + top_h));
     app.last_timeline_width = content.width();
     let painter = ui.painter().clone();
     painter.rect_filled(rect, 0.0, t.panel_bg);
@@ -377,6 +398,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             painter.rect_filled(Rect::from_min_max(pos2(a, content.min.y), pos2(b, content.max.y)), 0.0, t.in_out_shade);
         }
     }
+
+    // ---- Beat Sync beat grid, under the clips
+    beat::draw_grid(app, &painter, seq, &layout);
 
     // ---- clips
     draw_clips(app, &ctx, &painter, seq, seq_id, &rows, &layout, content, vclip, aclip, rate, t);
@@ -485,6 +509,12 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         super::timeline_captions::interact(app, ui, seq, caption_area, &layout);
     }
     let _ = TICKS_PER_SECOND;
+}
+
+/// Height of the Timeline's top block: [`TOP_H`], plus the tempo band's row while Beat Sync is on,
+/// so a sequence without it keeps all of its track space.
+fn top_h(seq: &Sequence) -> f32 {
+    if beat::active(seq).is_some() { TOP_H + beat::TEMPO_H } else { TOP_H }
 }
 
 /// The timeline view's animated state: eases zoom and scroll toward their targets (or jumps
@@ -619,6 +649,8 @@ fn draw_clips(
         ctx.set_cursor_icon(CursorIcon::Copy);
     }
     let duplicates = if app.session.state.show_duplicate_frame_markers { duplicate_markers(app, ctx, seq_id, seq) } else { Arc::default() };
+    // photos with their own Beat Sync duration get a pin (a map lookup per drawn clip)
+    let beat_overrides = seq.beat_sync.as_ref().filter(|b| b.enabled).map(|b| &b.overrides).filter(|o| !o.is_empty());
     for r in rows {
         let Some(tr) = seq.track(r.track) else { continue };
         let clip_rect = if r.kind == TrackKind::Video { vclip } else { aclip };
@@ -651,6 +683,9 @@ fn draw_clips(
             let x1 = layout.x_of(start + dur);
             let body = Rect::from_min_max(pos2(x0, r.rect.min.y + 1.0), pos2(x1.max(x0 + 1.0), r.rect.max.y - 1.0));
             draw_clip(app, ctx, &p, body, it, r.kind, selection.contains(&it.id), &t, rate);
+            if beat_overrides.is_some_and(|o| o.contains_key(&it.id)) {
+                beat::paint_override_pin(app, &p, body, it, &t);
+            }
             if volume_line {
                 super::timeline_volume::paint(&p, body, it);
             }
@@ -662,7 +697,12 @@ fn draw_clips(
                 let inside = p.with_clip_rect(body.intersect(p.clip_rect()));
                 paint_duplicate_stripes(app, &inside, layout, &d.ranges, start - it.start, (body.max.y - 3.0, body.max.y), visible, col, it.id);
             }
-            app.auto.add(&format!("timeline.clip.{}", it.id.0), body.intersect(content), &it.name);
+            if beat_overrides.is_some_and(|o| o.contains_key(&it.id)) {
+                // the pin, in words, in the clip's name
+                app.auto.add(&format!("timeline.clip.{}", it.id.0), body.intersect(content), &tlf!("{name}, manual beat duration", name = it.name.clone()));
+            } else {
+                app.auto.add(&format!("timeline.clip.{}", it.id.0), body.intersect(content), &it.name);
+            }
             // a nest that runs past the end of its sequence's contents: that part is empty
             if !previews.contains_key(&it.id)
                 && let Some(empty) = app.session.project.nest_overhang(it)

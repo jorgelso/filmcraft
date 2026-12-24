@@ -277,6 +277,11 @@ pub trait MediaSource: Send + Sync {
     fn with_raw_settings(&self, _settings: &raw::RawSettings) -> Option<SharedSource> {
         None
     }
+    /// Bytes of decoded pictures (and file contents) this source keeps in memory, for a cache
+    /// that bounds what its sources hold. None: the source does not say (it decodes on demand).
+    fn held_bytes(&self) -> Option<u64> {
+        None
+    }
 }
 
 pub type SharedSource = Arc<dyn MediaSource>;

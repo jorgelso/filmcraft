@@ -1243,6 +1243,8 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
         && let Some(p) = ctx.input(|i| i.pointer.press_origin())
     {
         app.tl.cancelled = false;
+        // a press anywhere else in the Timeline deselects the tempo region
+        app.tl.tempo_selected = None;
         let grab = grab_at(seq, layout, p, tool, mods, roll_ripple);
         // the playhead jumps to a press on the ruler at once, not only once the pointer has moved (#1090)
         if matches!(grab, Grab::Other(Hit::Ruler)) {
@@ -1430,7 +1432,12 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
             let all_enabled = !picked.is_empty() && picked.iter().all(|it| it.enabled);
             let linked = filmcraft_engine::commands::link_unlinks(&app.session, &sel);
             let mut first = true;
-            for group in CLIP_MENU {
+            for (gi, group) in CLIP_MENU.iter().enumerate() {
+                // Beat Sync's photo entries (when they apply) come right after the first group, where
+                // the menu is on screen
+                if gi == 1 {
+                    super::beat::clip_menu(app, ui, seq);
+                }
                 if !std::mem::take(&mut first) {
                     ui.separator();
                 }

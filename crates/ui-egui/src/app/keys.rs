@@ -200,6 +200,10 @@ impl FilmcraftApp {
                 }
                 continue;
             }
+            // Clear in the Timeline with a tempo region selected removes the region, not the clips
+            if self.ui.focused == PanelKind::Timeline && id == "edit.clear" && panels::timeline::delete_selected_region(self) {
+                continue;
+            }
             // Mark In/Out in the Source monitor when it has focus.
             let params = if let Some(p) = clear {
                 p

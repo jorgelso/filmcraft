@@ -8,6 +8,18 @@ pub(in super::super) fn snap(app: &mut FilmcraftApp, seq: &Sequence, layout: &La
     snap_to(app, seq, layout, t, exclude, true)
 }
 
+/// [`snap`] for a dragged tempo region: never onto `skip` (the region's own edges as they were
+/// at the press, which would hold a small move where it began).
+pub(super) fn snap_skipping(app: &mut FilmcraftApp, seq: &Sequence, layout: &Layout, t: Tick, skip: &[Tick]) -> Tick {
+    match targets(app, seq, layout, t, &[], true).into_iter().find(|(_, c)| !skip.contains(c)) {
+        Some((_, c)) => {
+            app.tl.snap_x = Some(layout.x_of(c));
+            c
+        }
+        None => t,
+    }
+}
+
 /// Where a dragged playhead lands: [`snap`], but not onto itself, or it would stick where it is
 /// and only move in jumps of `SNAP_PX` (#164).
 pub(super) fn snap_playhead(app: &mut FilmcraftApp, seq: &Sequence, layout: &Layout, t: Tick) -> Tick {
@@ -46,6 +58,8 @@ fn targets(app: &FilmcraftApp, seq: &Sequence, layout: &Layout, t: Tick, exclude
     cands.extend(seq.markers.iter().map(|m| m.start));
     cands.extend(seq.mark_in);
     cands.extend(seq.mark_out);
+    // Beat Sync: the beat lines near the pointer
+    cands.extend(super::beat::snap_targets(seq, layout, t));
     let x = layout.x_of(t);
     let mut near: Vec<(f32, Tick)> = cands.into_iter().map(|c| ((layout.x_of(c) - x).abs(), c)).filter(|(d, _)| *d < SNAP_PX).collect();
     // stable: ties keep candidate order
@@ -127,6 +141,13 @@ pub(in super::super) fn snap_caption(app: &mut FilmcraftApp, seq: &Sequence, lay
 pub fn hit_json(app: &FilmcraftApp, pos: Pos2, mods: egui::Modifiers) -> Value {
     let (Some(layout), Some(seq)) = (app.tl.layout.as_ref(), app.session.active_sequence()) else { return json!({"hit": "none"}) };
     let t = layout.tick_at(pos.x);
+    // the tempo band above the ruler (Beat Sync on): a region, one of its ends, or the band
+    if let Some((id, edge)) = super::beat::tempo_region_at(seq, layout, pos) {
+        return json!({"hit": "tempoRegion", "region": id.0, "edge": edge.map(|e| format!("{e:?}")), "time": t.0});
+    }
+    if super::beat::in_tempo_band(seq, layout, pos) {
+        return json!({"hit": "tempoBand", "time": t.0});
+    }
     let grab = grab_at(seq, layout, pos, app.ui.tool, mods, app.session.prefs.trim.selection_tool_roll_ripple);
     let kind = match grab {
         Grab::Edge { kind, .. } => json!(kind.name()),

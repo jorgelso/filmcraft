@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::beat_sync::{BeatSync, TempoRegionId};
 use super::track::{AudioChannels, Marker, Track, TrackItem, TrackKind};
 use super::{
     Caption, CaptionTrack, ClipId, Deserialize, EffectInstance, FrameRate, MarkerId, MergedClip, MixerStrip, MulticamSource, Serialize, TICKS_PER_SECOND, Tick,
@@ -176,6 +177,37 @@ pub struct Sequence {
     /// Split In/Out points (Markers ▸ Mark Split): per-channel overrides of `mark_in`/`mark_out`.
     #[serde(default, skip_serializing_if = "SplitMarks::is_empty")]
     pub split: SplitMarks,
+    /// Beat Sync settings (tempo, offset, tempo regions, photo duration overrides). `None` until
+    /// Beat Sync is first turned on for this sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beat_sync: Option<BeatSync>,
+}
+
+/// How an edit ripples the tracks it does not target, from [`Sequence::ripple_rule`]. While Beat
+/// Sync is on, no track ripples through its sync lock, and a track the edit touches only because it
+/// holds the linked partners of Beat Sync track clips does not ripple either: its partners follow
+/// their clips and nothing else on it moves. Otherwise sync-locked tracks ripple as usual.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RippleRule {
+    /// The Beat Sync track, while Beat Sync is on.
+    pub beat: Option<TrackId>,
+}
+
+impl RippleRule {
+    /// A track the edit does not target ripples with it.
+    pub fn sync_ripples(&self, t: &Track) -> bool {
+        self.beat.is_none() && t.sync_lock
+    }
+    /// A caption track the edit does not target ripples with it.
+    pub fn caption_ripples(&self, t: &CaptionTrack) -> bool {
+        self.beat.is_none() && t.sync_lock
+    }
+    /// A track the edit targets, or that holds clips it changes, ripples its other clips: every
+    /// track when Beat Sync is off, only the Beat Sync track while it is on (elsewhere the edit
+    /// changes its own clips and moves nothing else).
+    pub fn target_ripples(&self, track: TrackId) -> bool {
+        self.beat.is_none_or(|b| b == track)
+    }
 }
 
 /// Split edit points: separate video and audio In/Out points (Markers ▸ Mark Split). `None` means
@@ -300,6 +332,17 @@ impl Sequence {
         for cam in self.multicam.iter_mut().flat_map(|m| &mut m.cameras) {
             cam.video_track.iter_mut().chain(&mut cam.audio_tracks).for_each(track);
         }
+        if let Some(b) = &mut self.beat_sync {
+            b.track.iter_mut().for_each(track);
+            b.regions.iter_mut().for_each(|r| r.id = TempoRegionId(alloc()));
+            b.overrides = std::mem::take(&mut b.overrides)
+                .into_iter()
+                .map(|(mut c, d)| {
+                    clip(&mut c);
+                    (c, d)
+                })
+                .collect();
+        }
     }
     pub fn track(&self, id: TrackId) -> Option<&Track> {
         self.all_tracks().find(|t| t.id == id)
@@ -319,6 +362,26 @@ impl Sequence {
     }
     pub fn frame_rate(&self) -> FrameRate {
         self.settings.frame_rate
+    }
+    /// The video track Beat Sync lays out, while Beat Sync is on and that track exists (`None` =
+    /// the first video track).
+    pub fn beat_sync_track(&self) -> Option<TrackId> {
+        let sync = self.beat_sync.as_ref().filter(|b| b.enabled)?;
+        match sync.track {
+            Some(id) => self.video_tracks.iter().find(|t| t.id == id).map(|t| t.id),
+            None => self.video_tracks.first().map(|t| t.id),
+        }
+    }
+    /// How edits ripple the tracks they do not target (see [`RippleRule`]).
+    pub fn ripple_rule(&self) -> RippleRule {
+        RippleRule { beat: self.beat_sync_track() }
+    }
+    /// Whether an edit on other tracks ripples `track` through its sync lock: never while Beat
+    /// Sync is on (only the Beat Sync track's own edits move it, and the layout keeps it packed),
+    /// else when the track is sync-locked.
+    pub fn ripples_by_sync_lock(&self, track: TrackId) -> bool {
+        let rule = self.ripple_rule();
+        self.track(track).is_some_and(|t| rule.sync_ripples(t)) || self.caption_track(track).is_some_and(|t| rule.caption_ripples(t))
     }
     /// Sorted, de-duplicated edit points (clip boundaries) on all tracks.
     pub fn edit_points(&self) -> Vec<Tick> {
@@ -352,6 +415,9 @@ impl Sequence {
         }
         for t in &self.caption_tracks {
             t.check_bounds()?;
+        }
+        if let Some(b) = &self.beat_sync {
+            b.check()?;
         }
         Ok(())
     }

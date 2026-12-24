@@ -60,6 +60,7 @@ macro_rules! id_type {
     };
 }
 
+mod beat_sync;
 mod item;
 mod label;
 mod sequence;
@@ -68,15 +69,16 @@ mod source;
 mod track;
 mod view;
 
+pub use beat_sync::{BeatSync, Bpm, TempoRegion, TempoRegionId};
 pub use item::{AudioChannelMap, Bin, BinEntry, FREEFORM_STACK, Interpretation, ItemKind, MediaClip, MediaIdentity, MediaRef, ProjectItem};
 pub use label::Label;
 pub(crate) use sequence::bounded_time_range;
 pub use sequence::{
-    MAX_FRAME_PIXELS, MAX_FRAME_SIDE, MAX_PIXEL_ASPECT, Sequence, SequenceSettings, SplitMarks, checked_par, conformed_size, par_ratio, sane_par,
+    MAX_FRAME_PIXELS, MAX_FRAME_SIDE, MAX_PIXEL_ASPECT, RippleRule, Sequence, SequenceSettings, SplitMarks, checked_par, conformed_size, par_ratio, sane_par,
     validate_frame_size,
 };
 pub use settings::{IngestAction, IngestSettings, ProjectSettings, ScratchDisks};
-pub use source::resolve_auto_points;
+pub use source::{SourceCrop, resolve_auto_points};
 pub use track::{
     AudioChannels, FieldOptions, FieldProcessing, Marker, MarkerKind, TimeInterpolation, Track, TrackItem, TrackKind, Transition, TransitionAlign,
 };
@@ -117,6 +119,10 @@ pub struct Project {
     /// project item. Schema v12.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_graphics: BTreeMap<ItemId, SourceGraphic>,
+    /// Source crops (Clip ▸ Edit Source Clip…): the crop every timeline clip of a media item
+    /// carries, by project item.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_crops: BTreeMap<ItemId, SourceCrop>,
     /// Narrations (Text to Speech): the script and voice settings each generated WAV item was
     /// made from, keyed by that item. Schema v14.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -169,6 +175,7 @@ impl Project {
             transcripts: BTreeMap::new(),
             search_bins: Vec::new(),
             source_graphics: BTreeMap::new(),
+            source_crops: BTreeMap::new(),
             narrations: BTreeMap::new(),
             notes: String::new(),
             saved_media_paths: BTreeMap::new(),
@@ -200,7 +207,7 @@ impl Project {
         }
         self.search_bins.iter().for_each(|b| see(b.id.0));
         // deleting an item leaves these entries behind: a new item taking that id would inherit them
-        self.transcripts.keys().chain(self.source_graphics.keys()).chain(self.narrations.keys()).for_each(|i| see(i.0));
+        self.transcripts.keys().chain(self.source_graphics.keys()).chain(self.source_crops.keys()).chain(self.narrations.keys()).for_each(|i| see(i.0));
         // `lut.import` names LUTs `lut<id>`
         self.luts.iter().filter_map(|l| l.id.strip_prefix("lut")?.parse().ok()).for_each(&mut see);
         fn mixer(m: &MixerStrip) -> impl Iterator<Item = u64> + '_ {
@@ -214,6 +221,7 @@ impl Project {
                 ItemKind::Subclip { parent, .. } => see(parent.0),
                 ItemKind::Sequence(s) => {
                     s.markers.iter().for_each(|mk| see(mk.id.0));
+                    s.beat_sync.iter().flat_map(|b| &b.regions).for_each(|r| see(r.id.0));
                     mixer(&s.master_mixer).for_each(&mut see);
                     for t in s.all_tracks().chain(&s.submix_tracks) {
                         see(t.id.0);
@@ -410,6 +418,7 @@ impl Project {
             multicam: None,
             merged: None,
             split: SplitMarks::default(),
+            beat_sync: None,
         };
         for i in 0..v {
             let id = TrackId(self.alloc_id());

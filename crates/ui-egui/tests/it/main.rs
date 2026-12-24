@@ -1,5 +1,6 @@
 mod audio51_ui;
 mod audio_fx_editor_ui;
+mod beat_sync_ui;
 mod caption_copy_paste_ui;
 mod caption_export_ui;
 mod caption_list_follow_ui;
@@ -73,6 +74,7 @@ mod settings_ui;
 mod shared_docking_ui;
 mod slip_monitor_ui;
 mod source_drag_ui;
+mod source_editor_ui;
 mod source_playback_ui;
 mod status_bar_ui;
 mod support;

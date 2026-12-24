@@ -12,6 +12,7 @@
 
 pub mod aaf_omf;
 pub mod autosave;
+pub mod beat_sync;
 pub mod captions;
 pub mod clip_ops;
 pub mod color;
@@ -60,6 +61,7 @@ pub mod settings;
 pub mod shortcut_presets;
 pub mod shortcuts;
 pub mod slip;
+pub mod source_edit;
 pub mod source_monitor;
 pub mod still_migration;
 pub mod sync;
@@ -1077,6 +1079,8 @@ impl Session {
         let r = f(&mut p, &mut st)?;
         self.refuse_self_nesting(&p)?;
         self.drop_orphan_transitions(&mut p);
+        source_edit::sync_crops(&self.project, &mut p);
+        beat_sync::relayout(&self.project, &mut p)?;
         let old = std::mem::replace(&mut self.project, Arc::new(p));
         self.history.undo.push((label.to_string(), old, self.command_origin.clone()));
         if self.history.undo.len() > self.history.limit {
@@ -1104,6 +1108,8 @@ impl Session {
         let r = f(&mut p, &mut st)?;
         self.refuse_self_nesting(&p)?;
         self.drop_orphan_transitions(&mut p);
+        source_edit::sync_crops(&self.project, &mut p);
+        beat_sync::relayout(&self.project, &mut p)?;
         self.project = Arc::new(p);
         self.state = st;
         self.drop_stale_gap();
@@ -1472,6 +1478,8 @@ mod autosave_tests;
 #[cfg(test)]
 mod avi_import_tests;
 #[cfg(test)]
+mod beat_sync_tests;
+#[cfg(test)]
 mod clip_mismatch_tests;
 #[cfg(test)]
 mod clip_ops_tests;
@@ -1505,6 +1513,8 @@ mod linked_speed_tests;
 mod linked_trim_tests;
 #[cfg(test)]
 mod locked_clip_edits_tests;
+#[cfg(test)]
+mod many_stills_tests;
 #[cfg(test)]
 mod masks_tests;
 #[cfg(test)]
@@ -1571,6 +1581,8 @@ mod settings_tests;
 mod shortcuts_tests;
 #[cfg(test)]
 mod slip_tests;
+#[cfg(test)]
+mod source_edit_tests;
 #[cfg(test)]
 mod split_edit_ripple_trim_tests;
 #[cfg(test)]
