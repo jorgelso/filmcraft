@@ -180,6 +180,10 @@ impl MediaSource for DngStill {
         // a file that developed once develops again; if not, the caller keeps this source
         DngStill::open(&self.info.name, self.bytes.clone(), *settings).ok().map(|s| Arc::new(s) as SharedSource)
     }
+    /// The file's bytes and the pictures developed so far.
+    fn held_bytes(&self) -> Option<u64> {
+        Some((self.bytes.len() + self.cache.bytes()) as u64)
+    }
 }
 
 /// The frame rate and start time code (in frames at that rate) of a CinemaDNG sequence whose first
